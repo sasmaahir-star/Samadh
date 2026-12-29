@@ -2,11 +2,15 @@ package com.example.llvmstudio
 
 import android.app.Activity
 import android.os.Bundle
-import android.view.Gravity
-import android.view.View
-import android.widget.*
 import android.content.Intent
 import android.net.Uri
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.content.res.ColorStateList
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.*
 import java.io.File
 import java.io.InputStreamReader
 import kotlin.concurrent.thread
@@ -21,70 +25,175 @@ class MainActivity : Activity() {
     private val pickFile = 1001
     private val saveFile = 1002
 
+    private val bg = Color.rgb(12, 18, 35)
+    private val panel = Color.rgb(25, 35, 57)
+    private val blue = Color.rgb(35, 125, 245)
+    private val green = Color.rgb(24, 165, 105)
+    private val purple = Color.rgb(130, 75, 220)
+    private val orange = Color.rgb(225, 125, 35)
+    private val pink = Color.rgb(205, 65, 130)
+    private val cyan = Color.rgb(20, 155, 175)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(16, 16, 16, 16)
+            setPadding(16, 18, 16, 16)
+            setBackgroundColor(bg)
         }
-        val title = TextView(this).apply {
-            text = "LLVM Studio  •  Android 15"
-            textSize = 22f
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        pathLabel = TextView(this).apply { text = "No ELF / SO / object file selected" }
-        val choose = Button(this).apply {
-            text = "Choose ELF / .so / .o"
-            setOnClickListener {
-                val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                }
-                startActivityForResult(i, pickFile)
-            }
-        }
-        val command = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
-                listOf("Disassemble (AArch64)", "Show headers", "Show sections", "Show symbols", "HEX preview"))
-        }
-        val run = Button(this).apply {
-            text = "Run inspection"
-            setOnClickListener { runInspection(command.selectedItemPosition) }
-        }
-        output = EditText(this).apply {
-            setTextIsSelectable(true)
-            typeface = android.graphics.Typeface.MONOSPACE
-            textSize = 12f
-            gravity = Gravity.TOP
-            hint = "Inspection output appears here…"
-            minLines = 14
-        }
-        val scroll = ScrollView(this).apply { addView(output) }
-        root.addView(title)
-        root.addView(pathLabel)
-        root.addView(choose)
-        root.addView(command)
-        root.addView(run)
 
-        saveHexButton = Button(this).apply {
-            text = "Save Edited HEX as New File"
+        val title = TextView(this).apply {
+            text = "⚡ LLVM Studio"
+            textSize = 27f
+            setTextColor(Color.rgb(90, 175, 255))
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(8, 12, 8, 18)
+        }
+
+        pathLabel = TextView(this).apply {
+            text = "📂  No ELF / SO / object file selected"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setPadding(14, 14, 14, 14)
+            background = shape(panel, 14)
+        }
+
+        val choose = makeButton("📁  Choose ELF / .SO / .O", blue)
+        choose.setOnClickListener {
+            val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            startActivityForResult(i, pickFile)
+        }
+
+        val modeLabel = TextView(this).apply {
+            text = "🛠️  SELECT OPERATION"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(90, 210, 230))
+            setPadding(4, 16, 4, 8)
+        }
+
+        val command = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf(
+                    "⚙️  Disassemble (AArch64)",
+                    "📋  Show Headers",
+                    "🧩  Show Sections",
+                    "🔎  Show Symbols",
+                    "🔢  HEX Preview"
+                )
+            )
+        }
+
+        val run = makeButton("▶️  RUN INSPECTION", green)
+        run.setOnClickListener {
+            runInspection(command.selectedItemPosition)
+        }
+
+        saveHexButton = makeButton("💾  SAVE EDITED HEX AS NEW FILE", pink).apply {
             isEnabled = false
+            alpha = 0.55f
             setOnClickListener { saveHexCopy() }
         }
-        root.addView(saveHexButton)
-        root.addView(TextView(this).apply { text = "Read-only inspection • output can be copied or saved" })
-        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val outputLabel = TextView(this).apply {
+            text = "📟  INSPECTION OUTPUT"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(255, 190, 90))
+            setPadding(4, 18, 4, 8)
+        }
+
+        output = EditText(this).apply {
+            setTextIsSelectable(true)
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            gravity = Gravity.TOP
+            setTextColor(Color.rgb(190, 225, 255))
+            setHintTextColor(Color.GRAY)
+            hint = "Inspection output appears here..."
+            minLines = 14
+            setPadding(12, 12, 12, 12)
+            background = shape(panel, 12)
+        }
+
+        val scroll = ScrollView(this).apply {
+            addView(output)
+        }
+
+        root.addView(title)
+        root.addView(pathLabel, matchWrap())
+        addGap(root, 12)
+        root.addView(choose, matchWrap())
+        root.addView(modeLabel)
+        root.addView(command, matchWrap())
+        addGap(root, 10)
+        root.addView(run, matchWrap())
+        addGap(root, 8)
+        root.addView(saveHexButton, matchWrap())
+        root.addView(outputLabel)
+
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+
         setContentView(root)
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    private fun shape(color: Int, radius: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = radius.toFloat()
+        }
+    }
+
+    private fun makeButton(label: String, color: Int): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 14f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = shape(color, 18)
+            backgroundTintList = ColorStateList.valueOf(color)
+            setPadding(12, 12, 12, 12)
+            minHeight = 54
+        }
+    }
+
+    private fun matchWrap(): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    private fun addGap(root: LinearLayout, height: Int) {
+        root.addView(android.view.View(this), LinearLayout.LayoutParams(1, height))
+    }
+
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ) {
         super.onActivityResult(requestCode, resultCode, data)
 
         if (resultCode != RESULT_OK) return
 
         if (requestCode == pickFile) {
             selectedFile = data?.data
-            pathLabel.text = selectedFile?.lastPathSegment ?: "Selected file"
+            pathLabel.text = "📂  " +
+                (selectedFile?.lastPathSegment ?: "Selected file")
         } else if (requestCode == saveFile) {
             val destination = data?.data ?: return
             val source = selectedFile ?: return
@@ -108,14 +217,12 @@ class MainActivity : Activity() {
                 }
 
                 Toast.makeText(
-                    this,
-                    "Full file saved as a new copy",
+                    this, "Full file saved as a new copy",
                     Toast.LENGTH_LONG
                 ).show()
             } catch (e: Exception) {
                 Toast.makeText(
-                    this,
-                    "Save error: ${e.message}",
+                    this, "Save error: ${e.message}",
                     Toast.LENGTH_LONG
                 ).show()
             } finally {
@@ -161,13 +268,20 @@ class MainActivity : Activity() {
             startActivityForResult(intent, saveFile)
 
         } catch (e: Exception) {
-            Toast.makeText(this, "HEX error: ${e.message}", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this, "HEX error: ${e.message}",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
-    private fun readAtMost(input: java.io.InputStream, limit: Int): ByteArray {
+    private fun readAtMost(
+        input: java.io.InputStream,
+        limit: Int
+    ): ByteArray {
         val buffer = ByteArray(limit)
         var count = 0
+
         while (count < limit) {
             val read = input.read(buffer, count, limit - count)
             if (read < 0) break
@@ -178,37 +292,60 @@ class MainActivity : Activity() {
     }
 
     private fun runInspection(mode: Int) {
-        val uri = selectedFile ?: run { output.setText("Select a file first."); return }
+        val uri = selectedFile ?: run {
+            output.setText("Select a file first.")
+            return
+        }
+
         saveHexButton.isEnabled = false
-        output.setText("Preparing inspection…\n")
+        saveHexButton.alpha = 0.55f
+        output.setText("Preparing inspection...\n")
+
         thread {
             try {
-                val input = contentResolver.openInputStream(uri) ?: error("Cannot open selected file")
+                val input = contentResolver.openInputStream(uri)
+                    ?: error("Cannot open selected file")
+
                 val local = File(cacheDir, "input.bin")
-                input.use { src -> local.outputStream().use { dst -> src.copyTo(dst) } }
+                input.use { src ->
+                    local.outputStream().use { dst -> src.copyTo(dst) }
+                }
 
                 if (mode == 4) {
-                    val bytes = local.inputStream().use { readAtMost(it, 4096) }
+                    val bytes = local.inputStream().use {
+                        readAtMost(it, 4096)
+                    }
+
                     val hex = bytes.indices step 16
                     val text = buildString {
                         for (offset in hex) {
-                            val slice = bytes.sliceArray(offset until minOf(offset + 16, bytes.size))
+                            val slice = bytes.sliceArray(
+                                offset until minOf(offset + 16, bytes.size)
+                            )
                             append("%08x  ".format(offset))
-                            append(slice.joinToString(" ") { "%02x".format(it) })
+                            append(slice.joinToString(" ") {
+                                "%02x".format(it)
+                            })
                             append("\n")
                         }
                         append("\nHEX preview only (first 4096 bytes).")
                     }
+
                     runOnUiThread {
                         output.setText(text)
                         previewByteCount = bytes.size
                         saveHexButton.isEnabled = bytes.isNotEmpty()
+                        saveHexButton.alpha =
+                            if (bytes.isNotEmpty()) 1f else 0.55f
                     }
                     return@thread
                 }
 
-                // Execute LLVM from Android's extracted native library directory.
-                val tool = File(applicationInfo.nativeLibraryDir, "libllvm-objdump.so")
+                val tool = File(
+                    applicationInfo.nativeLibraryDir,
+                    "libllvm-objdump.so"
+                )
+
                 if (!tool.exists()) error("Bundled ARM64 llvm-objdump not found")
                 if (!tool.canExecute()) error("llvm-objdump is not executable")
 
@@ -219,20 +356,28 @@ class MainActivity : Activity() {
                     else -> listOf("-t", local.absolutePath)
                 }
 
-                val builder = ProcessBuilder(listOf(tool.absolutePath) + args)
-                    .redirectErrorStream(true)
+                val builder = ProcessBuilder(
+                    listOf(tool.absolutePath) + args
+                ).redirectErrorStream(true)
 
-                // Resolve LLVM shared libraries packaged in jniLibs/arm64-v8a.
                 val env = builder.environment()
-                env["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir +
+                env["LD_LIBRARY_PATH"] =
+                    applicationInfo.nativeLibraryDir +
                     ":" + (env["LD_LIBRARY_PATH"] ?: "")
 
                 val process = builder.start()
                 val result = InputStreamReader(process.inputStream).readText()
                 val exit = process.waitFor()
-                runOnUiThread { output.setText("$result\n[exit code: $exit]") }
+
+                runOnUiThread {
+                    output.setText("$result\n[exit code: $exit]")
+                }
             } catch (e: Exception) {
-                runOnUiThread { output.setText("Inspection error: ${e.message}\n\nSee README.md.") }
+                runOnUiThread {
+                    output.setText(
+                        "Inspection error: ${e.message}\n\nSee README.md."
+                    )
+                }
             }
         }
     }
