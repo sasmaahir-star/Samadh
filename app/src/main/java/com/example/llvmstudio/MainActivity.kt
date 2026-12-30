@@ -40,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var progressText: TextView
     private lateinit var cancelInspectionButton: Button
 
+    private lateinit var stringMinLengthInput: EditText
     private lateinit var pageInfo: TextView
     private lateinit var previousPageButton: Button
     private lateinit var nextPageButton: Button
@@ -104,12 +105,14 @@ class MainActivity : Activity() {
             "Call Graph", "Compare",
             "Terminal", "Build .so",
             "Debugger", "ELF Analyzer"
+            , "String Analyzer"
         )
 
         val colors = listOf(
             blue, purple, green, cyan,
             orange, pink, purple, blue,
             cyan, green, orange, pink
+            , purple
         )
 
         val scroll = ScrollView(this)
@@ -141,6 +144,7 @@ class MainActivity : Activity() {
                     when (label) {
                         "File Explorer", "Disassembler" -> showInspector(0)
                         "Functions" -> showInspector(5)
+                        "String Analyzer" -> showInspector(7)
                         else -> showFeature(label)
                     }
                 }
@@ -282,10 +286,11 @@ class MainActivity : Activity() {
                     "🔎  Static Symbols",
                     "🌐  Dynamic Symbols",
                     "🧬  Functions / Static Symbols",
-                    "🔢  HEX Preview"
+                    "🔢  HEX Preview",
+                      "🔤  String Analyzer"
                 )
             )
-            setSelection(initialMode.coerceIn(0, 6))
+            setSelection(initialMode.coerceIn(0, 7))
         }
 
         val run = makeButton("▶️  RUN INSPECTION", green)
@@ -336,6 +341,18 @@ class MainActivity : Activity() {
         root.addView(choose, matchWrap())
         root.addView(modeLabel)
         root.addView(command, matchWrap())
+        stringMinLengthInput = EditText(this).apply {
+            hint = "Minimum string length (default 4)"
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText("4")
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            setPadding(12, 10, 12, 10)
+            background = shape(panel, 10)
+        }
+        root.addView(stringMinLengthInput, matchWrap())
         addGap(root, 10)
         root.addView(run, matchWrap())
 
@@ -912,6 +929,161 @@ class MainActivity : Activity() {
         navigateToOutputOffset(bookmark.second)
     }
 
+
+    // Disk-backed, bounded-memory ASCII and UTF-8 string scanner.
+    private fun scanStrings(source: File, minimumLength: Int): File {
+        val result = File(cacheDir, "strings-${System.currentTimeMillis()}.txt")
+        val buffer = ByteArray(64 * 1024)
+        val candidate = ByteArray(4096)
+
+        var candidateSize = 0
+        var candidateStart = -1L
+        var fileOffset = 0L
+        var overflow = false
+        var stringCount = 0L
+        var lastProgress = 0L
+
+        fun flushCandidate(writer: java.io.BufferedWriter) {
+            if (overflow) {
+                overflow = false
+                candidateSize = 0
+                candidateStart = -1L
+                return
+            }
+
+            if (candidateSize == 0) return
+
+            try {
+                val decoder = Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+
+                val decoded = decoder.decode(
+                    java.nio.ByteBuffer.wrap(candidate, 0, candidateSize)
+                ).toString()
+
+                val codePoints = decoded.codePoints()
+                val valid = codePoints.allMatch { cp ->
+                    !Character.isISOControl(cp) &&
+                    Character.getType(cp) != Character.FORMAT.toInt() &&
+                    Character.getType(cp) != Character.LINE_SEPARATOR.toInt() &&
+                    Character.getType(cp) != Character.PARAGRAPH_SEPARATOR.toInt()
+                }
+
+                if (valid && decoded.codePointCount(0, decoded.length) >= minimumLength) {
+                    writer.write("0x%016X".format(java.util.Locale.US, candidateStart))
+                    writer.write("\t")
+                    writer.write(decoded)
+                    writer.newLine()
+                    stringCount++
+                }
+            } catch (_: java.nio.charset.CharacterCodingException) {
+                // Invalid UTF-8 sequences are not reported as strings.
+            }
+
+            candidateSize = 0
+            candidateStart = -1L
+        }
+
+        try {
+            java.io.BufferedInputStream(
+                java.io.FileInputStream(source),
+                64 * 1024
+            ).use { input ->
+                java.io.BufferedWriter(
+                    java.io.OutputStreamWriter(
+                        java.io.FileOutputStream(result),
+                        Charsets.UTF_8
+                    ),
+                    64 * 1024
+                ).use { writer ->
+
+                    writer.write("LLVM Studio - String Analyzer")
+                    writer.newLine()
+                    writer.write("Source: ${source.name}")
+                    writer.newLine()
+                    writer.write("Minimum length: $minimumLength")
+                    writer.newLine()
+                    writer.write("Format: file offset<TAB>string")
+                    writer.newLine()
+                    writer.newLine()
+
+                    while (true) {
+                        if (inspectionCancelled) {
+                            error("Inspection cancelled")
+                        }
+
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) continue
+
+                        for (i in 0 until read) {
+                            val value = buffer[i].toInt() and 0xff
+                            val printable = value in 0x20..0x7e || value >= 0x80
+
+                            if (printable) {
+                                if (!overflow) {
+                                    if (candidateSize == 0) {
+                                        candidateStart = fileOffset
+                                    }
+
+                                    if (candidateSize < candidate.size) {
+                                        candidate[candidateSize++] = value.toByte()
+                                    } else {
+                                        overflow = true
+                                        candidateSize = 0
+                                        candidateStart = -1L
+                                    }
+                                }
+                            } else {
+                                flushCandidate(writer)
+                            }
+
+                            fileOffset++
+                        }
+
+                        if (fileOffset - lastProgress >= 4L * 1024 * 1024) {
+                            lastProgress = fileOffset
+                            val total = source.length()
+                            val percent = if (total > 0L) {
+                                ((fileOffset * 100L) / total).coerceIn(0L, 100L).toInt()
+                            } else {
+                                0
+                            }
+
+                            runOnUiThread {
+                                if (!inspectionCancelled) {
+                                    progressBar.isIndeterminate = false
+                                    progressBar.progress = percent
+                                    progressText.text =
+                                        "Scanning: $percent% | $stringCount strings"
+                                }
+                            }
+                        }
+                    }
+
+                    flushCandidate(writer)
+                    writer.flush()
+                }
+            }
+
+            if (inspectionCancelled) {
+                error("Inspection cancelled")
+            }
+
+            runOnUiThread {
+                progressBar.isIndeterminate = false
+                progressBar.progress = 100
+                progressText.text = "String scan complete: $stringCount strings"
+            }
+
+            return result
+        } catch (e: Exception) {
+            result.delete()
+            throw e
+        }
+    }
+
     private fun runInspection(mode: Int) {
         val uri = selectedFile ?: run {
             output.setText("Select a file first.")
@@ -1056,6 +1228,27 @@ class MainActivity : Activity() {
                         progressBar.isIndeterminate = false
                         progressBar.progress = 100
                         progressText.text = "HEX preview ready"
+                    }
+                    return@thread
+                }
+
+                if (mode == 7) {
+                    val minimumLength = stringMinLengthInput.text.toString()
+                        .toIntOrNull()
+                        ?.coerceIn(1, 256) ?: 4
+
+                    val resultFile = scanStrings(local, minimumLength)
+
+                    runOnUiThread {
+                        inspectionOutputFile = resultFile
+                        inspectionExitCode = 0
+                        outputPageHistory.clear()
+                        showOutputPage(0L)
+                        saveHexButton.isEnabled = false
+                        saveHexButton.alpha = 0.55f
+                        progressBar.isIndeterminate = false
+                        progressBar.progress = 100
+                        progressText.text = "String Analyzer completed"
                     }
                     return@thread
                 }
