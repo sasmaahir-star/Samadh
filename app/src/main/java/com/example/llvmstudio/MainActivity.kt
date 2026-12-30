@@ -4,6 +4,7 @@ import android.app.Activity
 import android.os.Bundle
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -39,22 +40,24 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(16, 18, 16, 16)
+            setPadding(12, 10, 12, 10)
             setBackgroundColor(bg)
         }
 
         val title = TextView(this).apply {
             text = "⚡ LLVM Studio"
-            textSize = 27f
+            textSize = 25f
             setTextColor(Color.rgb(90, 175, 255))
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(8, 12, 8, 18)
+            setPadding(6, 6, 6, 10)
         }
 
         pathLabel = TextView(this).apply {
             text = "📂  No ELF / SO / object file selected"
-            textSize = 14f
+            textSize = 15f
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.WHITE)
             setPadding(14, 14, 14, 14)
             background = shape(panel, 14)
@@ -62,11 +65,15 @@ class MainActivity : Activity() {
 
         val choose = makeButton("📁  Choose ELF / .SO / .O", blue)
         choose.setOnClickListener {
-            val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            val i = Intent(Intent.ACTION_GET_CONTENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivityForResult(i, pickFile)
+            startActivityForResult(
+                Intent.createChooser(i, "Select ELF / SO / Object File"),
+                pickFile
+            )
         }
 
         val modeLabel = TextView(this).apply {
@@ -74,7 +81,7 @@ class MainActivity : Activity() {
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(90, 210, 230))
-            setPadding(4, 16, 4, 8)
+            setPadding(4, 10, 4, 4)
         }
 
         val command = Spinner(this).apply {
@@ -104,26 +111,27 @@ class MainActivity : Activity() {
 
         val outputLabel = TextView(this).apply {
             text = "📟  INSPECTION OUTPUT"
-            textSize = 15f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(255, 190, 90))
-            setPadding(4, 18, 4, 8)
+            setPadding(4, 10, 4, 5)
         }
 
         output = EditText(this).apply {
             setTextIsSelectable(true)
             typeface = Typeface.MONOSPACE
-            textSize = 12f
+            textSize = 15f
             gravity = Gravity.TOP
             setTextColor(Color.rgb(190, 225, 255))
             setHintTextColor(Color.GRAY)
             hint = "Inspection output appears here..."
-            minLines = 14
+            minLines = 18
             setPadding(12, 12, 12, 12)
             background = shape(panel, 12)
         }
 
         val scroll = ScrollView(this).apply {
+            isFillViewport = true
             addView(output)
         }
 
@@ -181,6 +189,33 @@ class MainActivity : Activity() {
         root.addView(android.view.View(this), LinearLayout.LayoutParams(1, height))
     }
 
+    private fun getDisplayName(uri: Uri): String {
+        var name: String? = null
+
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val index = cursor.getColumnIndex(
+                        OpenableColumns.DISPLAY_NAME
+                    )
+                    if (index >= 0) name = cursor.getString(index)
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        return name?.takeIf { it.isNotBlank() }
+            ?: Uri.decode(uri.lastPathSegment ?: "Selected file")
+                .substringAfterLast('/')
+                .substringAfterLast(':')
+    }
+
     override fun onActivityResult(
         requestCode: Int,
         resultCode: Int,
@@ -188,13 +223,28 @@ class MainActivity : Activity() {
     ) {
         super.onActivityResult(requestCode, resultCode, data)
 
+        if (requestCode == pickFile) {
+            if (resultCode != RESULT_OK) {
+                Toast.makeText(this, "File selection cancelled (code: $resultCode)", Toast.LENGTH_LONG).show()
+                return
+            }
+
+            val uri = data?.data
+            if (uri == null) {
+                Toast.makeText(this, "Picker returned no file URI", Toast.LENGTH_LONG).show()
+                return
+            }
+
+            selectedFile = uri
+            pathLabel.text = "📂  " + getDisplayName(uri)
+            output.setText("File selected successfully.\\nChoose an operation and tap RUN INSPECTION.")
+            Toast.makeText(this, "File selected successfully", Toast.LENGTH_SHORT).show()
+            return
+        }
+
         if (resultCode != RESULT_OK) return
 
-        if (requestCode == pickFile) {
-            selectedFile = data?.data
-            pathLabel.text = "📂  " +
-                (selectedFile?.lastPathSegment ?: "Selected file")
-        } else if (requestCode == saveFile) {
+        if (requestCode == saveFile) {
             val destination = data?.data ?: return
             val source = selectedFile ?: return
             val editedPrefix = pendingHexBytes ?: return
