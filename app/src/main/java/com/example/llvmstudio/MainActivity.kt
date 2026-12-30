@@ -23,6 +23,18 @@ class MainActivity : Activity() {
     private var selectedFile: Uri? = null
     private var pendingHexBytes: ByteArray? = null
     private var previewByteCount = 0
+
+    // Disk-backed inspection output paging for large ELF/SO files.
+    private var inspectionOutputFile: File? = null
+    private var outputPageStart = 0L
+    private var outputPageEnd = 0L
+    private var inspectionExitCode = -1
+    private val outputPageSize = 48 * 1024
+    private val outputPageHistory = mutableListOf<Long>()
+    private lateinit var pageInfo: TextView
+    private lateinit var previousPageButton: Button
+    private lateinit var nextPageButton: Button
+
     private val pickFile = 1001
     private val saveFile = 1002
 
@@ -313,6 +325,60 @@ class MainActivity : Activity() {
         root.addView(saveHexButton, matchWrap())
         root.addView(outputLabel)
 
+        pageInfo = TextView(this).apply {
+            text = "Output pages will appear here"
+            textSize = 12f
+            setTextColor(Color.LTGRAY)
+            gravity = Gravity.CENTER
+            setPadding(4, 6, 4, 6)
+        }
+
+        val pageRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        previousPageButton = makeButton("← PREVIOUS", cyan).apply {
+            isEnabled = false
+            alpha = 0.5f
+            setOnClickListener {
+                if (outputPageHistory.isNotEmpty()) {
+                    val previous = outputPageHistory.removeAt(
+                        outputPageHistory.lastIndex
+                    )
+                    showOutputPage(previous)
+                }
+            }
+        }
+
+        nextPageButton = makeButton("NEXT →", blue).apply {
+            isEnabled = false
+            alpha = 0.5f
+            setOnClickListener {
+                val file = inspectionOutputFile ?: return@setOnClickListener
+                if (outputPageEnd < file.length()) {
+                    outputPageHistory.add(outputPageStart)
+                    showOutputPage(outputPageEnd)
+                }
+            }
+        }
+
+        pageRow.addView(
+            previousPageButton,
+            LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+        )
+
+        pageRow.addView(
+            nextPageButton,
+            LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+        )
+
+        root.addView(pageInfo, matchWrap())
+        root.addView(pageRow, matchWrap())
+
         root.addView(
             scroll,
             LinearLayout.LayoutParams(
@@ -507,6 +573,40 @@ class MainActivity : Activity() {
         return buffer.copyOf(count)
     }
 
+    private fun showOutputPage(start: Long) {
+        val file = inspectionOutputFile ?: return
+
+        try {
+            val length = file.length()
+            val safeStart = start.coerceIn(0L, length)
+            val count = minOf(outputPageSize.toLong(), length - safeStart).toInt()
+            val bytes = ByteArray(count)
+
+            java.io.RandomAccessFile(file, "r").use { random ->
+                random.seek(safeStart)
+                random.readFully(bytes)
+                outputPageEnd = random.filePointer
+            }
+
+            outputPageStart = safeStart
+            output.setText(String(bytes, Charsets.UTF_8))
+
+            pageInfo.text =
+                "Bytes $safeStart–$outputPageEnd / $length  |  Exit: $inspectionExitCode"
+
+            previousPageButton.isEnabled = outputPageHistory.isNotEmpty()
+            previousPageButton.alpha =
+                if (previousPageButton.isEnabled) 1f else 0.5f
+
+            nextPageButton.isEnabled = outputPageEnd < length
+            nextPageButton.alpha =
+                if (nextPageButton.isEnabled) 1f else 0.5f
+
+        } catch (e: Exception) {
+            output.setText("Cannot read output page: ${e.message}")
+        }
+    }
+
     private fun runInspection(mode: Int) {
         val uri = selectedFile ?: run {
             output.setText("Select a file first.")
@@ -597,12 +697,23 @@ class MainActivity : Activity() {
                     applicationInfo.nativeLibraryDir +
                     ":" + (env["LD_LIBRARY_PATH"] ?: "")
 
+                // Keep the complete objdump output on disk instead of
+                // loading a potentially enormous result into Android RAM.
+                val outputFile = File(
+                    cacheDir,
+                    "inspection-${System.currentTimeMillis()}.txt"
+                )
+
+                builder.redirectOutput(outputFile)
+
                 val process = builder.start()
-                val result = InputStreamReader(process.inputStream).readText()
                 val exit = process.waitFor()
 
                 runOnUiThread {
-                    output.setText("$result\n[exit code: $exit]")
+                    inspectionOutputFile = outputFile
+                    inspectionExitCode = exit
+                    outputPageHistory.clear()
+                    showOutputPage(0L)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
