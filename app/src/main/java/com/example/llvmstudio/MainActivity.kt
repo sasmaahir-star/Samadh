@@ -31,9 +31,26 @@ class MainActivity : Activity() {
     private var inspectionExitCode = -1
     private val outputPageSize = 48 * 1024
     private val outputPageHistory = mutableListOf<Long>()
+
+    // Large-file processing controls.
+    @Volatile private var inspectionRunning = false
+    @Volatile private var inspectionCancelled = false
+    @Volatile private var activeProcess: Process? = null
+    private lateinit var progressBar: ProgressBar
+    private lateinit var progressText: TextView
+    private lateinit var cancelInspectionButton: Button
+
     private lateinit var pageInfo: TextView
     private lateinit var previousPageButton: Button
     private lateinit var nextPageButton: Button
+
+    // Search, address navigation and session bookmarks.
+    private lateinit var searchInput: EditText
+    private lateinit var jumpInput: EditText
+    private lateinit var searchStatus: TextView
+    private val searchMatches = mutableListOf<Long>()
+    private var searchIndex = -1
+    private val outputBookmarks = mutableListOf<Pair<String, Long>>()
 
     private val pickFile = 1001
     private val saveFile = 1002
@@ -321,6 +338,38 @@ class MainActivity : Activity() {
         root.addView(command, matchWrap())
         addGap(root, 10)
         root.addView(run, matchWrap())
+
+        progressText = TextView(this).apply {
+            text = "Ready"
+            textSize = 12f
+            setTextColor(Color.LTGRAY)
+            setPadding(4, 6, 4, 4)
+        }
+
+        progressBar = ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            progress = 0
+            isIndeterminate = false
+        }
+
+        cancelInspectionButton = makeButton("CANCEL INSPECTION", pink).apply {
+            isEnabled = false
+            alpha = 0.5f
+            setOnClickListener {
+                inspectionCancelled = true
+                activeProcess?.destroy()
+                progressText.text = "Cancellation requested..."
+                isEnabled = false
+                alpha = 0.5f
+            }
+        }
+
+        root.addView(progressText, matchWrap())
+        root.addView(progressBar, matchWrap())
+        root.addView(cancelInspectionButton, matchWrap())
+
         addGap(root, 8)
         root.addView(saveHexButton, matchWrap())
         root.addView(outputLabel)
@@ -378,6 +427,103 @@ class MainActivity : Activity() {
 
         root.addView(pageInfo, matchWrap())
         root.addView(pageRow, matchWrap())
+
+        searchInput = EditText(this).apply {
+            hint = "Search function / symbol / instruction"
+            singleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            textSize = 14f
+            background = shape(panel, 8)
+            setPadding(10, 8, 10, 8)
+        }
+        root.addView(searchInput, matchWrap())
+
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        val searchButton = makeButton("SEARCH", purple).apply {
+            setOnClickListener { searchOutput() }
+        }
+        val previousMatchButton = makeButton("← MATCH", cyan).apply {
+            setOnClickListener { moveSearch(-1) }
+        }
+        val nextMatchButton = makeButton("MATCH →", blue).apply {
+            setOnClickListener { moveSearch(1) }
+        }
+
+        for (button in listOf(
+            searchButton, previousMatchButton, nextMatchButton
+        )) {
+            searchRow.addView(
+                button,
+                LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            )
+        }
+        root.addView(searchRow, matchWrap())
+
+        jumpInput = EditText(this).apply {
+            hint = "Output byte offset (decimal or 0xHEX)"
+            singleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            textSize = 14f
+            background = shape(panel, 8)
+            setPadding(10, 8, 10, 8)
+        }
+        root.addView(jumpInput, matchWrap())
+
+        val navigationRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        val jumpButton = makeButton("GO TO OFFSET", orange).apply {
+            setOnClickListener {
+                val raw = jumpInput.text.toString().trim()
+                val offset = if (raw.startsWith("0x", true)) {
+                    raw.substring(2).toLongOrNull(16)
+                } else {
+                    raw.toLongOrNull()
+                }
+
+                if (offset == null || offset < 0L) {
+                    searchStatus.text = "Enter a valid non-negative offset."
+                } else {
+                    navigateToOutputOffset(offset)
+                }
+            }
+        }
+
+        val bookmarkButton = makeButton("SAVE BOOKMARK", green).apply {
+            setOnClickListener { saveOutputBookmark() }
+        }
+
+        val openBookmarkButton = makeButton("OPEN LAST", pink).apply {
+            setOnClickListener { openLastOutputBookmark() }
+        }
+
+        for (button in listOf(
+            jumpButton, bookmarkButton, openBookmarkButton
+        )) {
+            navigationRow.addView(
+                button,
+                LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            )
+        }
+        root.addView(navigationRow, matchWrap())
+
+        searchStatus = TextView(this).apply {
+            text = "Search ready. Bookmarks are kept for this session."
+            textSize = 12f
+            setTextColor(Color.LTGRAY)
+            setPadding(4, 5, 4, 5)
+        }
+        root.addView(searchStatus, matchWrap())
 
         root.addView(
             scroll,
@@ -607,24 +753,279 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun navigateToOutputOffset(offset: Long) {
+        val file = inspectionOutputFile
+        if (file == null) {
+            searchStatus.text = "Run an inspection first."
+            return
+        }
+
+        if (file.length() == 0L) {
+            searchStatus.text = "Inspection output is empty."
+            return
+        }
+
+        outputPageHistory.add(outputPageStart)
+        showOutputPage(offset.coerceIn(0L, file.length() - 1L))
+        searchStatus.text = "Opened output offset $offset"
+    }
+
+    private fun searchOutput() {
+        val file = inspectionOutputFile
+        val query = searchInput.text.toString().trim()
+
+        if (file == null) {
+            searchStatus.text = "Run an inspection first."
+            return
+        }
+        if (query.isEmpty()) {
+            searchStatus.text = "Enter text to search."
+            return
+        }
+
+        val pattern = query.toByteArray(Charsets.UTF_8)
+        if (pattern.size > 4096) {
+            searchStatus.text = "Search text is too long."
+            return
+        }
+
+        searchStatus.text = "Searching output file..."
+        searchMatches.clear()
+        searchIndex = -1
+
+        thread {
+            val matches = mutableListOf<Long>()
+
+            try {
+                java.io.RandomAccessFile(file, "r").use { random ->
+                    val chunkSize = 64 * 1024
+                    val buffer = ByteArray(chunkSize + pattern.size)
+                    var carry = 0
+                    var fileOffset = 0L
+
+                    val lowerPattern = pattern.map {
+                        val v = it.toInt() and 255
+                        if (v in 65..90) v + 32 else v
+                    }
+
+                    while (true) {
+                        val count = random.read(buffer, carry, chunkSize)
+                        if (count < 0) break
+
+                        val available = carry + count
+                        val baseOffset = fileOffset - carry
+                        val lastStart = available - pattern.size
+
+                        if (lastStart >= 0) {
+                            for (i in 0..lastStart) {
+                                var equal = true
+
+                                for (j in pattern.indices) {
+                                    val v = buffer[i + j].toInt() and 255
+                                    val folded =
+                                        if (v in 65..90) v + 32 else v
+
+                                    if (folded != lowerPattern[j]) {
+                                        equal = false
+                                        break
+                                    }
+                                }
+
+                                if (equal) {
+                                    matches.add(baseOffset + i)
+                                    if (matches.size >= 10000) break
+                                }
+                            }
+                        }
+
+                        if (matches.size >= 10000 || count == 0) break
+
+                        fileOffset += count
+                        carry = minOf(pattern.size - 1, available)
+
+                        if (carry > 0) {
+                            System.arraycopy(
+                                buffer, available - carry,
+                                buffer, 0, carry
+                            )
+                        }
+                    }
+                }
+
+                runOnUiThread {
+                    searchMatches.clear()
+                    searchMatches.addAll(matches)
+                    searchIndex = if (matches.isEmpty()) -1 else 0
+
+                    if (matches.isEmpty()) {
+                        searchStatus.text = "No matches found: $query"
+                    } else {
+                        searchStatus.text =
+                            "Found ${matches.size} matches. Showing 1."
+                        navigateToOutputOffset(matches[0])
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    searchStatus.text = "Search error: ${e.message}"
+                }
+            }
+        }
+    }
+
+    private fun moveSearch(direction: Int) {
+        if (searchMatches.isEmpty()) {
+            searchStatus.text = "Run Search first."
+            return
+        }
+
+        searchIndex =
+            (searchIndex + direction + searchMatches.size) %
+            searchMatches.size
+
+        val offset = searchMatches[searchIndex]
+        searchStatus.text =
+            "Match ${searchIndex + 1} of ${searchMatches.size}"
+        navigateToOutputOffset(offset)
+    }
+
+    private fun saveOutputBookmark() {
+        if (inspectionOutputFile == null) {
+            searchStatus.text = "Run an inspection first."
+            return
+        }
+
+        val name = "Bookmark ${outputBookmarks.size + 1}"
+        outputBookmarks.add(name to outputPageStart)
+        searchStatus.text =
+            "$name saved at output offset $outputPageStart"
+    }
+
+    private fun openLastOutputBookmark() {
+        val bookmark = outputBookmarks.lastOrNull()
+        if (bookmark == null) {
+            searchStatus.text = "No bookmarks saved in this session."
+            return
+        }
+
+        searchStatus.text = "Opening ${bookmark.first}"
+        navigateToOutputOffset(bookmark.second)
+    }
+
     private fun runInspection(mode: Int) {
         val uri = selectedFile ?: run {
             output.setText("Select a file first.")
             return
         }
 
+        if (inspectionRunning) {
+            searchStatus.text = "An inspection is already running."
+            return
+        }
+
+        inspectionRunning = true
+        inspectionCancelled = false
+        activeProcess = null
+
+        searchMatches.clear()
+        searchIndex = -1
+        outputBookmarks.clear()
+        outputPageHistory.clear()
+        inspectionOutputFile = null
+        outputPageStart = 0L
+        outputPageEnd = 0L
+        searchStatus.text = "Search and bookmarks reset."
+
         saveHexButton.isEnabled = false
         saveHexButton.alpha = 0.55f
+        cancelInspectionButton.isEnabled = true
+        cancelInspectionButton.alpha = 1f
+        progressBar.isIndeterminate = false
+        progressBar.progress = 0
+        progressText.text = "Preparing file..."
+
         output.setText("Preparing inspection...\n")
 
         thread {
             try {
+                var totalBytes = -1L
+
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val sizeIndex =
+                            cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                            totalBytes = cursor.getLong(sizeIndex)
+                        }
+                    }
+                }
+
+                if (inspectionCancelled) {
+                    error("Inspection cancelled")
+                }
+
+                val local = File(cacheDir, "input.bin")
+                var copiedBytes = 0L
+                var lastUpdate = 0L
+
                 val input = contentResolver.openInputStream(uri)
                     ?: error("Cannot open selected file")
 
-                val local = File(cacheDir, "input.bin")
                 input.use { src ->
-                    local.outputStream().use { dst -> src.copyTo(dst) }
+                    local.outputStream().buffered(64 * 1024).use { dst ->
+                        val buffer = ByteArray(64 * 1024)
+
+                        while (true) {
+                            if (inspectionCancelled) {
+                                error("Inspection cancelled")
+                            }
+
+                            val count = src.read(buffer)
+                            if (count < 0) break
+                            if (count == 0) continue
+
+                            dst.write(buffer, 0, count)
+                            copiedBytes += count
+
+                            if (
+                                copiedBytes - lastUpdate >= 1024 * 1024 ||
+                                (totalBytes > 0 && copiedBytes >= totalBytes)
+                            ) {
+                                lastUpdate = copiedBytes
+
+                                runOnUiThread {
+                                    if (!inspectionCancelled) {
+                                        if (totalBytes > 0) {
+                                            val percent =
+                                                ((copiedBytes * 100) /
+                                                    totalBytes)
+                                                    .coerceIn(0L, 100L)
+                                                    .toInt()
+
+                                            progressBar.progress = percent
+                                            progressText.text =
+                                                "Copying: $percent% " +
+                                                "($copiedBytes / $totalBytes bytes)"
+                                        } else {
+                                            progressBar.isIndeterminate = true
+                                            progressText.text =
+                                                "Copying: $copiedBytes bytes"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (inspectionCancelled) {
+                    error("Inspection cancelled")
                 }
 
                 if (mode == 6) {
@@ -632,9 +1033,8 @@ class MainActivity : Activity() {
                         readAtMost(it, 4096)
                     }
 
-                    val hex = bytes.indices step 16
                     val text = buildString {
-                        for (offset in hex) {
+                        for (offset in bytes.indices step 16) {
                             val slice = bytes.sliceArray(
                                 offset until minOf(offset + 16, bytes.size)
                             )
@@ -653,8 +1053,16 @@ class MainActivity : Activity() {
                         saveHexButton.isEnabled = bytes.isNotEmpty()
                         saveHexButton.alpha =
                             if (bytes.isNotEmpty()) 1f else 0.55f
+                        progressBar.isIndeterminate = false
+                        progressBar.progress = 100
+                        progressText.text = "HEX preview ready"
                     }
                     return@thread
+                }
+
+                runOnUiThread {
+                    progressBar.isIndeterminate = true
+                    progressText.text = "Running LLVM inspection..."
                 }
 
                 val tool = File(
@@ -662,8 +1070,12 @@ class MainActivity : Activity() {
                     "libllvm-objdump.so"
                 )
 
-                if (!tool.exists()) error("Bundled ARM64 llvm-objdump not found")
-                if (!tool.canExecute()) error("llvm-objdump is not executable")
+                if (!tool.exists()) {
+                    error("Bundled ARM64 llvm-objdump not found")
+                }
+                if (!tool.canExecute()) {
+                    error("llvm-objdump is not executable")
+                }
 
                 val args = when (mode) {
                     0 -> listOf(
@@ -697,8 +1109,6 @@ class MainActivity : Activity() {
                     applicationInfo.nativeLibraryDir +
                     ":" + (env["LD_LIBRARY_PATH"] ?: "")
 
-                // Keep the complete objdump output on disk instead of
-                // loading a potentially enormous result into Android RAM.
                 val outputFile = File(
                     cacheDir,
                     "inspection-${System.currentTimeMillis()}.txt"
@@ -707,19 +1117,74 @@ class MainActivity : Activity() {
                 builder.redirectOutput(outputFile)
 
                 val process = builder.start()
-                val exit = process.waitFor()
+                activeProcess = process
+
+                while (
+                    !process.waitFor(
+                        200,
+                        java.util.concurrent.TimeUnit.MILLISECONDS
+                    )
+                ) {
+                    if (inspectionCancelled) {
+                        process.destroy()
+
+                        if (
+                            !process.waitFor(
+                                500,
+                                java.util.concurrent.TimeUnit.MILLISECONDS
+                            )
+                        ) {
+                            process.destroyForcibly()
+                        }
+                        break
+                    }
+                }
+
+                if (inspectionCancelled) {
+                    if (process.isAlive) {
+                        process.destroyForcibly()
+                        process.waitFor()
+                    }
+                    error("Inspection cancelled")
+                }
+
+                val exit = process.exitValue()
 
                 runOnUiThread {
                     inspectionOutputFile = outputFile
                     inspectionExitCode = exit
                     outputPageHistory.clear()
                     showOutputPage(0L)
+                    progressBar.isIndeterminate = false
+                    progressBar.progress = 100
+                    progressText.text =
+                        "Inspection complete (exit code $exit)"
                 }
+
             } catch (e: Exception) {
+                val cancelled = inspectionCancelled
+
                 runOnUiThread {
                     output.setText(
-                        "Inspection error: ${e.message}\n\nSee README.md."
+                        if (cancelled) {
+                            "Inspection cancelled."
+                        } else {
+                            "Inspection error: ${e.message}"
+                        }
                     )
+
+                    progressBar.isIndeterminate = false
+                    progressText.text =
+                        if (cancelled) "Cancelled" else "Inspection failed"
+                }
+            } finally {
+                activeProcess = null
+                inspectionRunning = false
+
+                runOnUiThread {
+                    cancelInspectionButton.isEnabled = false
+                    cancelInspectionButton.alpha = 0.5f
+                    progressBar.isIndeterminate = false
                 }
             }
         }
