@@ -110,7 +110,8 @@ class MainActivity : Activity() {
 
                 button.setOnClickListener {
                     when (label) {
-                        "File Explorer", "Disassembler" -> showInspector()
+                        "File Explorer", "Disassembler" -> showInspector(0)
+                        "Functions" -> showInspector(5)
                         else -> showFeature(label)
                     }
                 }
@@ -194,7 +195,7 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
-    private fun showInspector() {
+    private fun showInspector(initialMode: Int = 0) {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(12, 10, 12, 10)
@@ -246,13 +247,16 @@ class MainActivity : Activity() {
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
                 listOf(
-                    "⚙️  Disassemble (AArch64)",
-                    "📋  Show Headers",
+                    "⚙️  Full Disassembly (AArch64)",
+                    "📋  Show ELF Headers",
                     "🧩  Show Sections",
-                    "🔎  Show Symbols",
+                    "🔎  Static Symbols",
+                    "🌐  Dynamic Symbols",
+                    "🧬  Functions / Static Symbols",
                     "🔢  HEX Preview"
                 )
             )
+            setSelection(initialMode.coerceIn(0, 6))
         }
 
         val run = makeButton("▶️  RUN INSPECTION", green)
@@ -523,7 +527,7 @@ class MainActivity : Activity() {
                     local.outputStream().use { dst -> src.copyTo(dst) }
                 }
 
-                if (mode == 4) {
+                if (mode == 6) {
                     val bytes = local.inputStream().use {
                         readAtMost(it, 4096)
                     }
@@ -562,10 +566,26 @@ class MainActivity : Activity() {
                 if (!tool.canExecute()) error("llvm-objdump is not executable")
 
                 val args = when (mode) {
-                    0 -> listOf("-d", "--arch-name=aarch64", local.absolutePath)
+                    0 -> listOf(
+                        "-D",
+                        "--show-all-symbols",
+                        "--demangle",
+                        "--arch-name=aarch64",
+                        local.absolutePath
+                    )
                     1 -> listOf("-f", local.absolutePath)
                     2 -> listOf("-h", local.absolutePath)
-                    else -> listOf("-t", local.absolutePath)
+                    3, 5 -> listOf(
+                        "--syms",
+                        "--demangle",
+                        local.absolutePath
+                    )
+                    4 -> listOf(
+                        "--dynamic-syms",
+                        "--demangle",
+                        local.absolutePath
+                    )
+                    else -> error("Unknown inspection mode")
                 }
 
                 val builder = ProcessBuilder(
