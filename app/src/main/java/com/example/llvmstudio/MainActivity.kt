@@ -430,7 +430,7 @@ class MainActivity : Activity() {
 
         searchInput = EditText(this).apply {
             hint = "Search function / symbol / instruction"
-            singleLine = true
+            isSingleLine = true
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
             textSize = 14f
@@ -467,7 +467,7 @@ class MainActivity : Activity() {
 
         jumpInput = EditText(this).apply {
             hint = "Output byte offset (decimal or 0xHEX)"
-            singleLine = true
+            isSingleLine = true
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
             textSize = 14f
