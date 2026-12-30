@@ -37,7 +37,164 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        showHome()
+    }
 
+
+    private fun showHome() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(14, 16, 14, 12)
+            setBackgroundColor(bg)
+        }
+
+        val title = TextView(this).apply {
+            text = "⚡ LLVM Studio"
+            textSize = 27f
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(90, 175, 255))
+            setPadding(4, 12, 4, 5)
+        }
+
+        val subtitle = TextView(this).apply {
+            text = "ARM64 REVERSE ENGINEERING STUDIO"
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(Color.LTGRAY)
+            setPadding(4, 4, 4, 18)
+        }
+
+        root.addView(title, matchWrap())
+        root.addView(subtitle, matchWrap())
+
+        val items = listOf(
+            "File Explorer", "Functions",
+            "Disassembler", "Code Search",
+            "Assembly Editor", "HEX Editor",
+            "Call Graph", "Compare",
+            "Terminal", "Build .so",
+            "Debugger", "ELF Analyzer"
+        )
+
+        val colors = listOf(
+            blue, purple, green, cyan,
+            orange, pink, purple, blue,
+            cyan, green, orange, pink
+        )
+
+        val scroll = ScrollView(this)
+        val menu = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        items.chunked(2).forEachIndexed { index, pair ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            pair.forEachIndexed { position, label ->
+                val itemIndex = index * 2 + position
+                val button = makeButton(
+                    label,
+                    colors[itemIndex]
+                )
+
+                val params = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    1f
+                ).apply {
+                    setMargins(4, 5, 4, 5)
+                }
+
+                button.setOnClickListener {
+                    when (label) {
+                        "File Explorer", "Disassembler" -> showInspector()
+                        else -> showFeature(label)
+                    }
+                }
+
+                row.addView(button, params)
+            }
+
+            menu.addView(row, matchWrap())
+        }
+
+        scroll.addView(menu)
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+
+        val footer = TextView(this).apply {
+            text = "LLVM 21  •  AArch64  •  ELF Tools"
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(Color.LTGRAY)
+            setPadding(4, 12, 4, 4)
+        }
+
+        root.addView(footer, matchWrap())
+        setContentView(root)
+    }
+
+    private fun showFeature(name: String) {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16, 18, 16, 16)
+            setBackgroundColor(bg)
+        }
+
+        val title = TextView(this).apply {
+            text = "⚡ LLVM Studio"
+            textSize = 25f
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(90, 175, 255))
+        }
+
+        val heading = TextView(this).apply {
+            text = name
+            textSize = 22f
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(8, 28, 8, 20)
+        }
+
+        val info = TextView(this).apply {
+            text = "This feature is planned for LLVM Studio.\\n\\n" +
+                "It is not implemented yet."
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(Color.LTGRAY)
+            setPadding(12, 20, 12, 30)
+            background = shape(panel, 14)
+        }
+
+        val back = makeButton("← MAIN MENU", blue)
+        back.setOnClickListener { showHome() }
+
+        val inspector = makeButton("📂 OPEN FILE INSPECTOR", green)
+        inspector.setOnClickListener { showInspector() }
+
+        root.addView(title, matchWrap())
+        root.addView(heading, matchWrap())
+        root.addView(info, matchWrap())
+        addGap(root, 18)
+        root.addView(back, matchWrap())
+        addGap(root, 10)
+        root.addView(inspector, matchWrap())
+
+        setContentView(root)
+    }
+
+    private fun showInspector() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(12, 10, 12, 10)
@@ -136,6 +293,11 @@ class MainActivity : Activity() {
         }
 
         root.addView(title)
+
+        val homeButton = makeButton("← MAIN MENU", cyan)
+        homeButton.setOnClickListener { showHome() }
+        root.addView(homeButton, matchWrap())
+
         root.addView(pathLabel, matchWrap())
         addGap(root, 12)
         root.addView(choose, matchWrap())
