@@ -7,6 +7,9 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.SpannableString
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.graphics.drawable.GradientDrawable
 import android.content.res.ColorStateList
 import android.view.Gravity
@@ -783,6 +786,69 @@ class MainActivity : Activity() {
         return buffer.copyOf(count)
     }
 
+
+    private fun colorizeInspectionText(source: String): SpannableString {
+        val styled = SpannableString(source)
+
+        styled.setSpan(
+            ForegroundColorSpan(Color.rgb(220, 230, 245)),
+            0, source.length,
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+
+        fun paint(pattern: Regex, group: Int, color: Int, bold: Boolean = false) {
+            for (match in pattern.findAll(source)) {
+                val range = match.groups[group] ?: continue
+                styled.setSpan(
+                    ForegroundColorSpan(color),
+                    range.range.first,
+                    range.range.last + 1,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                if (bold) {
+                    styled.setSpan(
+                        StyleSpan(Typeface.BOLD),
+                        range.range.first,
+                        range.range.last + 1,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+            }
+        }
+
+        // AArch64 instruction addresses.
+        paint(
+            Regex("(?m)^\\s*([0-9a-fA-F]+:)"),
+            1, Color.rgb(100, 220, 130), true
+        )
+
+        // AArch64 instruction bytes.
+        paint(
+            Regex("(?m)^\\s*[0-9a-fA-F]+:(\\s+(?:[0-9a-fA-F]{2,8}\\s+)+)"),
+            1, Color.rgb(255, 205, 95)
+        )
+
+        // Assembly mnemonics.
+        paint(
+            Regex("(?m)^\\s*[0-9a-fA-F]+:\\s+(?:[0-9a-fA-F]{2,8}\\s+)+([A-Za-z.][A-Za-z0-9_.]*)"),
+            1, Color.rgb(70, 215, 235), true
+        )
+
+        // Function and symbol labels.
+        paint(
+            Regex("(?m)^.*(<[^>]+>:)"),
+            1, Color.rgb(190, 135, 255), true
+        )
+
+        // ELF section names and section table rows.
+        paint(
+            Regex("(?m)^\\s*(\\[\\s*\\d+\\]|Sections:|Idx\\s+Name)"),
+            1, Color.rgb(255, 175, 100), true
+        )
+
+        return styled
+    }
+
     private fun showOutputPage(start: Long) {
         val file = inspectionOutputFile ?: return
 
@@ -799,7 +865,7 @@ class MainActivity : Activity() {
             }
 
             outputPageStart = safeStart
-            output.setText(String(bytes, Charsets.UTF_8))
+            output.setText(colorizeInspectionText(String(bytes, Charsets.UTF_8)))
 
             pageInfo.text =
                 "Bytes $safeStart–$outputPageEnd / $length  |  Exit: $inspectionExitCode"
