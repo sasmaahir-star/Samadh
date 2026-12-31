@@ -2,6 +2,7 @@ package com.example.llvmstudio
 
 import android.app.Activity
 import android.os.Bundle
+import android.content.res.Configuration
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -24,8 +25,13 @@ class MainActivity : Activity() {
     private lateinit var pathLabel: TextView
     private lateinit var saveHexButton: Button
     private var selectedFile: Uri? = null
+    private var isInspectorVisible = false
+    private var pendingInspectionMode: Int? = null
     private var pendingHexBytes: ByteArray? = null
+    private var pendingHexSource: Uri? = null
+    private var pendingHexOriginalPrefixSize = 0
     private var previewByteCount = 0
+    private var hexOriginalPrefixSize = 0
 
     // Disk-backed inspection output paging for large ELF/SO files.
     private var inspectionOutputFile: File? = null
@@ -54,10 +60,29 @@ class MainActivity : Activity() {
     private lateinit var searchStatus: TextView
     private val searchMatches = mutableListOf<Long>()
     private var searchIndex = -1
+    @Volatile private var searchGeneration = 0L
     private val outputBookmarks = mutableListOf<Pair<String, Long>>()
 
     private val pickFile = 1001
     private val saveFile = 1002
+    private val assemblyOpenFile = 1003
+    private val assemblySaveFile = 1004
+    private val assemblyCompileSaveFile = 1008
+    private var pendingAssemblyObjectFile: File? = null
+    private lateinit var assemblyResultView: TextView
+    private val luaOpenFile = 1005
+    private val luaSaveFile = 1006
+    private val luaCompileSaveFile = 1007
+    private lateinit var assemblyCodeEditor: EditText
+    private var pendingAssemblyText: String? = null
+
+    private lateinit var luaCodeEditor: EditText
+    private lateinit var luaResultView: TextView
+    private var isLuaEditorVisible = false
+    private var isAssemblyEditorVisible = false
+    private var pendingLuaText: String? = null
+    private var pendingLuaOutputFile: File? = null
+
 
     private val bg = Color.rgb(12, 18, 35)
     private val panel = Color.rgb(25, 35, 57)
@@ -70,11 +95,89 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        showHome()
+        enableWorkspaceFullscreen()
+        showInspector(autoPick = false)
+    }
+
+    private fun enableWorkspaceFullscreen() {
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = (
+            android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                or android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                or android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                or android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                or android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        )
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) enableWorkspaceFullscreen()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+
+        if (isLuaEditorVisible) {
+            val oldLuaText = luaCodeEditor.text.toString()
+            showLuaEditor()
+            luaCodeEditor.setText(oldLuaText)
+            return
+        }
+
+        if (isAssemblyEditorVisible) {
+            val oldAssemblyText = assemblyCodeEditor.text.toString()
+            showAssemblyEditor()
+            assemblyCodeEditor.setText(oldAssemblyText)
+            return
+        }
+
+        if (!isInspectorVisible) {
+            showHome()
+            return
+        }
+
+        val oldOutput = if (::output.isInitialized)
+            output.text.toString() else ""
+        val oldSearch = if (::searchInput.isInitialized)
+            searchInput.text.toString() else ""
+        val oldJump = if (::jumpInput.isInitialized)
+            jumpInput.text.toString() else ""
+        val oldStatus = if (::searchStatus.isInitialized)
+            searchStatus.text.toString() else "Search ready."
+
+        showInspector(autoPick = false)
+
+        selectedFile?.let {
+            pathLabel.text = "📂  " + getDisplayName(it)
+        }
+
+        output.setText(oldOutput)
+        searchInput.setText(oldSearch)
+        jumpInput.setText(oldJump)
+        searchStatus.text = oldStatus
+
+        saveHexButton.isEnabled = previewByteCount > 0
+        saveHexButton.alpha = if (previewByteCount > 0) 1f else 0.55f
+
+        if (inspectionOutputFile?.exists() == true) {
+            showOutputPage(outputPageStart)
+        }
+
+        if (inspectionRunning) {
+            progressText.text = "Inspection continues..."
+            progressBar.isIndeterminate = true
+            cancelInspectionButton.isEnabled = true
+            cancelInspectionButton.alpha = 1f
+        }
     }
 
 
     private fun showHome() {
+        isLuaEditorVisible = false
+        isAssemblyEditorVisible = false
+        isInspectorVisible = false
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(14, 16, 14, 12)
@@ -107,15 +210,15 @@ class MainActivity : Activity() {
             "Assembly Editor", "HEX Editor",
             "Call Graph", "Compare",
             "Terminal", "Build .so",
-            "Debugger", "ELF Analyzer"
-            , "String Analyzer"
+            "Debugger", "ELF Analyzer",
+            "String Analyzer", "Lua Compiler"
         )
 
         val colors = listOf(
             blue, purple, green, cyan,
             orange, pink, purple, blue,
-            cyan, green, orange, pink
-            , purple
+            cyan, green, orange, pink,
+            purple, purple
         )
 
         val scroll = ScrollView(this)
@@ -145,7 +248,8 @@ class MainActivity : Activity() {
 
                 button.setOnClickListener {
                     when (label) {
-                        "File Explorer", "Disassembler" -> showInspector(0)
+                        "File Explorer" -> showInspector()
+                        "Disassembler" -> showInspector(0)
                         "Functions" -> showInspector(5)
                         "String Analyzer" -> showInspector(7)
                         else -> showFeature(label)
@@ -177,10 +281,448 @@ class MainActivity : Activity() {
         }
 
         root.addView(footer, matchWrap())
+
+
         setContentView(root)
     }
 
+
+    private fun showAssemblyEditor() {
+        isLuaEditorVisible = false
+        isAssemblyEditorVisible = true
+        isInspectorVisible = false
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(8, 8, 8, 8)
+            setBackgroundColor(bg)
+        }
+
+        val heading = TextView(this).apply {
+            text = "LLVM Studio / AArch64 Assembly Editor"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(90, 175, 255))
+            setPadding(4, 6, 4, 8)
+        }
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        val open = makeCompactButton("OPEN .S", blue)
+        open.setOnClickListener {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            startActivityForResult(intent, assemblyOpenFile)
+        }
+
+        val saveAs = makeCompactButton("SAVE .S", green)
+        saveAs.setOnClickListener {
+            pendingAssemblyText = assemblyCodeEditor.text.toString()
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TITLE, "untitled.s")
+            }
+            startActivityForResult(intent, assemblySaveFile)
+        }
+
+        val assemble = makeCompactButton("ASSEMBLE .O", purple)
+        assemble.setOnClickListener {
+            val sourceText = assemblyCodeEditor.text.toString()
+            if (sourceText.isBlank()) {
+                assemblyResultView.text = "Assembly source is empty."
+                return@setOnClickListener
+            }
+
+            val workDir = File(cacheDir, "assembly-work").apply { mkdirs() }
+            val source = File(workDir, "source.s")
+            val output = File(workDir, "output.o")
+            val log = File(workDir, "assembler-output.txt")
+
+            try {
+                source.writeText(sourceText, Charsets.UTF_8)
+                output.delete()
+                log.delete()
+            } catch (e: Exception) {
+                assemblyResultView.text = "Source error: ${e.message}"
+                return@setOnClickListener
+            }
+
+            assemble.isEnabled = false
+            assemblyResultView.text = "Assembling AArch64 source..."
+
+            thread {
+                val result = try {
+                    val process = ProcessBuilder(
+                        File(applicationInfo.nativeLibraryDir, "libllvm-mc.so").absolutePath,
+                        "-triple=aarch64-linux-android",
+                        "-filetype=obj",
+                        source.absolutePath,
+                        "-o",
+                        output.absolutePath
+                    ).directory(workDir)
+                        .redirectErrorStream(true)
+                        .redirectOutput(log)
+                        .apply {
+                            environment()["LD_LIBRARY_PATH"] =
+                                applicationInfo.nativeLibraryDir
+                        }
+                        .start()
+
+                    val finished = process.waitFor(
+                        60, java.util.concurrent.TimeUnit.SECONDS
+                    )
+
+                    if (!finished) {
+                        process.destroyForcibly()
+                        process.waitFor()
+                        Pair(124, "Assembler timed out after 60 seconds.")
+                    } else {
+                        Pair(
+                            process.exitValue(),
+                            if (log.isFile) log.readText().ifBlank {
+                                "(no diagnostics)"
+                            } else "(no diagnostics)"
+                        )
+                    }
+                } catch (e: Exception) {
+                    Pair(-1, "Assembler error: ${e.message}")
+                }
+
+                runOnUiThread {
+                    assemble.isEnabled = true
+                    if (result.first == 0 && output.isFile && output.length() > 0) {
+                        pendingAssemblyObjectFile = output
+                        assemblyResultView.text =
+                            "ASSEMBLY SUCCESS\nAArch64 ELF object: ${output.length()} bytes\nChoose SAVE .O to export."
+                    } else {
+                        pendingAssemblyObjectFile = null
+                        assemblyResultView.text =
+                            "ASSEMBLY FAILED (exit ${result.first})\n${result.second}"
+                    }
+                }
+            }
+        }
+
+        val saveObject = makeCompactButton("SAVE .O", green)
+        saveObject.setOnClickListener {
+            val compiled = pendingAssemblyObjectFile
+            if (compiled == null || !compiled.isFile) {
+                assemblyResultView.text = "Compile assembly first."
+            } else {
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/octet-stream"
+                    putExtra(Intent.EXTRA_TITLE, "output.o")
+                }
+                startActivityForResult(intent, assemblyCompileSaveFile)
+            }
+        }
+
+        val back = makeCompactButton("MAIN MENU", orange)
+        back.setOnClickListener { showHome() }
+
+        for (button in listOf(open, saveAs, assemble, saveObject, back)) {
+            actions.addView(
+                button,
+                LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            )
+        }
+
+        assemblyCodeEditor = EditText(this).apply {
+            setText("// LLVM Studio - AArch64 assembly\n.text\n.global _start\n_start:\n    // Write AArch64 instructions here\n")
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.TOP or Gravity.START
+            setTextColor(Color.rgb(220, 230, 245))
+            setHint("Write AArch64 assembly source...")
+            setPadding(10, 10, 10, 10)
+            setBackgroundColor(Color.rgb(8, 13, 25))
+            isSingleLine = false
+            setHorizontallyScrolling(true)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(assemblyCodeEditor)
+        }
+
+        assemblyResultView = TextView(this).apply {
+            text = "AArch64 assembler ready."
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.LTGRAY)
+            setPadding(8, 8, 8, 8)
+            background = shape(panel, 6)
+        }
+
+        root.addView(heading, matchWrap())
+        root.addView(actions, matchWrap())
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        root.addView(
+            assemblyResultView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 75
+            )
+        )
+        setContentView(root)
+    }
+
+    private fun showLuaEditor() {
+        isAssemblyEditorVisible = false
+        isInspectorVisible = false
+        isLuaEditorVisible = true
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(10, 10, 10, 10)
+            setBackgroundColor(bg)
+        }
+
+        val heading = TextView(this).apply {
+            text = "⚡ LLVM Studio  /  Lua 5.3.6"
+            textSize = 19f
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(90, 175, 255))
+            setPadding(4, 8, 4, 10)
+        }
+
+        luaCodeEditor = EditText(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 13f
+            gravity = Gravity.TOP or Gravity.START
+            setTextColor(Color.rgb(205, 225, 245))
+            setHintTextColor(Color.GRAY)
+            hint = "-- Write Lua 5.3.6 code here"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setPadding(10, 10, 10, 10)
+            background = shape(panel, 8)
+            minLines = 10
+        }
+
+        luaResultView = TextView(this).apply {
+            text = "Lua 5.3.6 ready. Open or write a .lua file."
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.LTGRAY)
+            setPadding(10, 10, 10, 10)
+            background = shape(panel, 8)
+        }
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        fun actionButton(label: String, color: Int, click: () -> Unit) {
+            val button = makeCompactButton(label, color)
+            button.setOnClickListener { click() }
+            actions.addView(
+                button,
+                LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    1f
+                ).apply { setMargins(2, 3, 2, 3) }
+            )
+        }
+
+        actionButton("OPEN", blue) {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            startActivityForResult(intent, luaOpenFile)
+        }
+
+        actionButton("SAVE", green) {
+            pendingLuaText = luaCodeEditor.text.toString()
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TITLE, "untitled.lua")
+            }
+            startActivityForResult(intent, luaSaveFile)
+        }
+
+        actionButton("COMPILE", purple) {
+            val sourceText = luaCodeEditor.text.toString()
+            val workDir = File(cacheDir, "lua-work").apply { mkdirs() }
+            val source = File(workDir, "source.lua")
+            val compiled = File(workDir, "output.luac")
+
+            try {
+                source.writeText(sourceText, Charsets.UTF_8)
+                compiled.delete()
+                luaResultView.text = "Compiling with Lua 5.3.6..."
+            } catch (e: Exception) {
+                luaResultView.text = "Source error: ${e.message}"
+                return@actionButton
+            }
+
+            thread {
+                val result = runLuaTool(
+                    listOf(
+                        File(applicationInfo.nativeLibraryDir, "libluac.so").absolutePath,
+                        "-o", compiled.absolutePath,
+                        source.absolutePath
+                    ),
+                    workDir
+                )
+
+                runOnUiThread {
+                    if (result.first == 0 && compiled.isFile) {
+                        pendingLuaOutputFile = compiled
+                        luaResultView.text =
+                            "Compile successful. Choose where to save output.luac."
+
+                        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "application/octet-stream"
+                            putExtra(Intent.EXTRA_TITLE, "untitled.luac")
+                        }
+                        startActivityForResult(intent, luaCompileSaveFile)
+                    } else {
+                        luaResultView.text =
+                            "COMPILE ERROR (exit ${result.first})\n${result.second}"
+                    }
+                }
+            }
+        }
+
+        actionButton("RUN", cyan) {
+            val workDir = File(cacheDir, "lua-work").apply { mkdirs() }
+            val source = File(workDir, "source.lua")
+
+            try {
+                source.writeText(luaCodeEditor.text.toString(), Charsets.UTF_8)
+                luaResultView.text = "Running Lua script..."
+            } catch (e: Exception) {
+                luaResultView.text = "Source error: ${e.message}"
+                return@actionButton
+            }
+
+            thread {
+                val result = runLuaTool(
+                    listOf(
+                        File(applicationInfo.nativeLibraryDir, "liblua-cli.so").absolutePath,
+                        source.absolutePath
+                    ),
+                    workDir
+                )
+
+                runOnUiThread {
+                    luaResultView.text =
+                        "RUN RESULT (exit ${result.first})\n${result.second}"
+                }
+            }
+        }
+
+        val back = makeCompactButton("← MAIN MENU", orange)
+        back.setOnClickListener { showHome() }
+
+        root.addView(heading, matchWrap())
+        root.addView(actions, matchWrap())
+        root.addView(
+            luaCodeEditor,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply { setMargins(0, 5, 0, 5) }
+        )
+        root.addView(
+            TextView(this).apply {
+                text = "OUTPUT / ERRORS"
+                textSize = 11f
+                setTextColor(Color.rgb(90, 175, 255))
+            },
+            matchWrap()
+        )
+
+        val resultScroll = ScrollView(this)
+        resultScroll.addView(luaResultView)
+        root.addView(
+            resultScroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                105
+            )
+        )
+        root.addView(back, matchWrap())
+        setContentView(root)
+    }
+
+    private fun runLuaTool(
+        command: List<String>,
+        workDir: File
+    ): Pair<Int, String> {
+        return try {
+            val outputFile = File(workDir, "lua-tool-output.txt")
+            val process = ProcessBuilder(command)
+                .directory(workDir)
+                .redirectErrorStream(true)
+                .redirectOutput(outputFile)
+                .apply {
+                    environment()["LD_LIBRARY_PATH"] =
+                        applicationInfo.nativeLibraryDir
+                    environment()["HOME"] = filesDir.absolutePath
+                }
+                .start()
+
+            val finished = process.waitFor(
+                60,
+                java.util.concurrent.TimeUnit.SECONDS
+            )
+
+            if (!finished) {
+                process.destroyForcibly()
+                process.waitFor()
+                val output = if (outputFile.isFile) {
+                    outputFile.readText()
+                } else {
+                    ""
+                }
+                Pair(124, "Lua process timed out after 60 seconds.\n$output")
+            } else {
+                val output = if (outputFile.isFile) {
+                    outputFile.readText()
+                } else {
+                    ""
+                }
+                Pair(process.exitValue(), output.ifBlank { "(no output)" })
+            }
+        } catch (e: Exception) {
+            Pair(-1, "Lua process error: ${e.message}")
+        }
+    }
+
     private fun showFeature(name: String) {
+        if (name == "Lua Compiler") {
+            showLuaEditor()
+            return
+        }
+        if (name == "Assembly Editor") {
+            showAssemblyEditor()
+            return
+        }
+        isInspectorVisible = false
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(16, 18, 16, 16)
@@ -231,16 +773,34 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
-    private fun showInspector(initialMode: Int = 0) {
+    private fun showInspector(
+        initialMode: Int = -1,
+        autoPick: Boolean = true
+    ) {
+        isLuaEditorVisible = false
+        isAssemblyEditorVisible = false
+        isInspectorVisible = true
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(12, 10, 12, 10)
+            setPadding(0, 0, 0, 0)
             setBackgroundColor(bg)
+        }
+
+        val landscape =
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+        val workspace = LinearLayout(this).apply {
+            orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        }
+
+        val mainPane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(1, 1, 1, 1)
         }
 
         val title = TextView(this).apply {
             text = "⚡ LLVM Studio"
-            textSize = 25f
+            textSize = 18f
             setTextColor(Color.rgb(90, 175, 255))
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -249,15 +809,15 @@ class MainActivity : Activity() {
 
         pathLabel = TextView(this).apply {
             text = "📂  No ELF / SO / object file selected"
-            textSize = 15f
+            textSize = 12f
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.WHITE)
-            setPadding(14, 14, 14, 14)
+            setPadding(8, 7, 8, 7)
             background = shape(panel, 14)
         }
 
-        val choose = makeButton("📁  Choose ELF / .SO / .O", blue)
+        val choose = makeCompactButton("📁  Choose ELF / .SO / .O", blue)
         choose.setOnClickListener {
             val i = Intent(Intent.ACTION_GET_CONTENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -270,41 +830,10 @@ class MainActivity : Activity() {
             )
         }
 
-        val modeLabel = TextView(this).apply {
-            text = "🛠️  SELECT OPERATION"
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(90, 210, 230))
-            setPadding(4, 10, 4, 4)
-        }
-
-        val command = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                listOf(
-                    "⚙️  Full Disassembly (AArch64)",
-                    "📋  Show ELF Headers",
-                    "🧩  Show Sections",
-                    "🔎  Static Symbols",
-                    "🌐  Dynamic Symbols",
-                    "🧬  Functions / Static Symbols",
-                    "🔢  HEX Preview",
-                      "🔤  String Analyzer"
-                )
-            )
-            setSelection(initialMode.coerceIn(0, 7))
-        }
-
-        val run = makeButton("▶️  RUN INSPECTION", green)
-        run.setOnClickListener {
-            runInspection(command.selectedItemPosition)
-        }
-
-        saveHexButton = makeButton("💾  SAVE EDITED HEX AS NEW FILE", pink).apply {
+        saveHexButton = makeCompactButton("💾  SAVE EDITED HEX AS NEW FILE", pink).apply {
             isEnabled = false
             alpha = 0.55f
-            setOnClickListener { saveHexCopy() }
+            setOnClickListener { showHexEditorDialog() }
         }
 
         val outputLabel = TextView(this).apply {
@@ -318,19 +847,26 @@ class MainActivity : Activity() {
         output = EditText(this).apply {
             setTextIsSelectable(true)
             typeface = Typeface.MONOSPACE
-            textSize = 15f
+            textSize = 12f
             gravity = Gravity.TOP
             setTextColor(Color.rgb(190, 225, 255))
             setHintTextColor(Color.GRAY)
             hint = "Inspection output appears here..."
-            minLines = 18
-            setPadding(12, 12, 12, 12)
+            minLines = 8
+            setPadding(7, 5, 7, 5)
             background = shape(panel, 12)
         }
 
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             addView(output)
+        }
+
+        val toolsPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(2, 2, 2, 2)
+            background = shape(panel, 6)
         }
 
         val headerRow = LinearLayout(this).apply {
@@ -344,7 +880,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
 
-        val moreButton = makeButton("⋮", purple).apply {
+        val moreButton = makeCompactButton("⋮", purple).apply {
             textSize = 26f
             setPadding(8, 0, 8, 0)
             setOnClickListener { anchor ->
@@ -355,34 +891,25 @@ class MainActivity : Activity() {
                     "🧩 Show Sections",
                     "🔎 Static Symbols",
                     "🌐 Dynamic Symbols",
-                    "🧬 Functions / Static Symbols",
+                    "🧬 Functions / Disassembly",
                     "🔢 HEX Preview",
-                    "🔤 String Analyzer"
+                    "🔤 String Analyzer",
+                    "📦 Program Headers / Segments"
                 )
 
                 operations.forEachIndexed { index, name ->
                     popup.menu.add(0, index, index, name)
                 }
 
-                popup.setOnMenuItemClickListener { item ->
+                popup.menu.add(0, 100, 100, "← Main Menu")
+                  popup.setOnMenuItemClickListener { item ->
                     val mode = item.itemId
+                    if (mode == 100) {
+                        showHome()
+                        return@setOnMenuItemClickListener true
+                    }
                     if (mode == 7) {
-                        val lengthInput = EditText(this@MainActivity).apply {
-                            hint = "Minimum string length"
-                            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-                            setSingleLine(true)
-                            setText("4")
-                        }
-                        android.app.AlertDialog.Builder(this@MainActivity)
-                            .setTitle("String Analyzer")
-                            .setMessage("Enter minimum string length (1-256)")
-                            .setView(lengthInput)
-                            .setNegativeButton("CANCEL", null)
-                            .setPositiveButton("SCAN") { _, _ ->
-                                stringMinLengthInput = lengthInput
-                                runInspection(7)
-                            }
-                            .show()
+                        showStringAnalyzerDialog()
                     } else {
                         runInspection(mode)
                     }
@@ -391,16 +918,68 @@ class MainActivity : Activity() {
                 popup.show()
             }
         }
+        val openQuick = makeCompactButton("OPEN", blue).apply {
+            setOnClickListener { choose.performClick() }
+        }
+        val findQuick = makeCompactButton("FIND", purple).apply {
+            setOnClickListener {
+                toolsPanel.visibility = View.VISIBLE
+                searchInput.requestFocus()
+                val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+                    as android.view.inputmethod.InputMethodManager
+                imm.showSoftInput(searchInput, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+        val bookmarkQuick = makeCompactButton("★", green).apply {
+            setOnClickListener { saveOutputBookmark() }
+        }
+
+        for (quick in listOf(openQuick, findQuick, bookmarkQuick)) {
+            headerRow.addView(
+                quick,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(2, 0, 2, 0) }
+            )
+        }
         headerRow.addView(moreButton)
-        root.addView(headerRow, matchWrap())
+        mainPane.addView(headerRow, matchWrap())
 
-        val homeButton = makeButton("← MAIN MENU", cyan)
-        homeButton.setOnClickListener { showHome() }
-        root.addView(homeButton, matchWrap())
+        // Compact workspace tabs: connected to real inspection operations.
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 2, 0, 3)
+        }
 
-        root.addView(pathLabel, matchWrap())
-        addGap(root, 12)
-        root.addView(choose, matchWrap())
+        val disassemblyTab = makeCompactButton("‹› Disassembly", blue).apply {
+            setOnClickListener { runInspection(0) }
+        }
+        val hexTab = makeCompactButton("HEX View", purple).apply {
+            setOnClickListener { runInspection(6) }
+        }
+        val stringTab = makeCompactButton("String View", cyan).apply {
+            setOnClickListener { showStringAnalyzerDialog() }
+        }
+        val elfTab = makeCompactButton("ELF Info", green).apply {
+            setOnClickListener { runInspection(1) }
+        }
+
+        for (tab in listOf(disassemblyTab, hexTab, stringTab, elfTab)) {
+            tabRow.addView(
+                tab,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(2, 0, 2, 0)
+                }
+            )
+        }
+        mainPane.addView(tabRow, matchWrap())
+
+
+        mainPane.addView(pathLabel, matchWrap())
+        addGap(mainPane, 2)
+        mainPane.addView(choose, matchWrap())
 
         progressText = TextView(this).apply {
             text = "Ready"
@@ -417,7 +996,7 @@ class MainActivity : Activity() {
             isIndeterminate = false
         }
 
-        cancelInspectionButton = makeButton("CANCEL INSPECTION", pink).apply {
+        cancelInspectionButton = makeCompactButton("CANCEL INSPECTION", pink).apply {
             isEnabled = false
             alpha = 0.5f
             setOnClickListener {
@@ -429,13 +1008,13 @@ class MainActivity : Activity() {
             }
         }
 
-        root.addView(progressText, matchWrap())
-        root.addView(progressBar, matchWrap())
-        root.addView(cancelInspectionButton, matchWrap())
+        mainPane.addView(progressText, matchWrap())
+        mainPane.addView(progressBar, matchWrap())
+        mainPane.addView(cancelInspectionButton, matchWrap())
 
-        addGap(root, 8)
-        root.addView(saveHexButton, matchWrap())
-        root.addView(outputLabel)
+        addGap(mainPane, 2)
+        mainPane.addView(saveHexButton, matchWrap())
+        mainPane.addView(outputLabel)
 
         pageInfo = TextView(this).apply {
             text = "Output pages will appear here"
@@ -449,7 +1028,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
         }
 
-        previousPageButton = makeButton("← PREVIOUS", cyan).apply {
+        previousPageButton = makeCompactButton("← PREVIOUS", cyan).apply {
             isEnabled = false
             alpha = 0.5f
             setOnClickListener {
@@ -462,7 +1041,7 @@ class MainActivity : Activity() {
             }
         }
 
-        nextPageButton = makeButton("NEXT →", blue).apply {
+        nextPageButton = makeCompactButton("NEXT →", blue).apply {
             isEnabled = false
             alpha = 0.5f
             setOnClickListener {
@@ -488,8 +1067,8 @@ class MainActivity : Activity() {
             )
         )
 
-        root.addView(pageInfo, matchWrap())
-        root.addView(pageRow, matchWrap())
+        toolsPanel.addView(pageInfo, matchWrap())
+        toolsPanel.addView(pageRow, matchWrap())
 
         searchInput = EditText(this).apply {
             hint = "Search function / symbol / instruction"
@@ -500,19 +1079,19 @@ class MainActivity : Activity() {
             background = shape(panel, 8)
             setPadding(10, 8, 10, 8)
         }
-        root.addView(searchInput, matchWrap())
+        toolsPanel.addView(searchInput, matchWrap())
 
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
 
-        val searchButton = makeButton("SEARCH", purple).apply {
+        val searchButton = makeCompactButton("SEARCH", purple).apply {
             setOnClickListener { searchOutput() }
         }
-        val previousMatchButton = makeButton("← MATCH", cyan).apply {
+        val previousMatchButton = makeCompactButton("← MATCH", cyan).apply {
             setOnClickListener { moveSearch(-1) }
         }
-        val nextMatchButton = makeButton("MATCH →", blue).apply {
+        val nextMatchButton = makeCompactButton("MATCH →", blue).apply {
             setOnClickListener { moveSearch(1) }
         }
 
@@ -526,7 +1105,7 @@ class MainActivity : Activity() {
                 )
             )
         }
-        root.addView(searchRow, matchWrap())
+        toolsPanel.addView(searchRow, matchWrap())
 
         jumpInput = EditText(this).apply {
             hint = "Output byte offset (decimal or 0xHEX)"
@@ -537,13 +1116,13 @@ class MainActivity : Activity() {
             background = shape(panel, 8)
             setPadding(10, 8, 10, 8)
         }
-        root.addView(jumpInput, matchWrap())
+        toolsPanel.addView(jumpInput, matchWrap())
 
         val navigationRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
 
-        val jumpButton = makeButton("GO TO OFFSET", orange).apply {
+        val jumpButton = makeCompactButton("GO TO OFFSET", orange).apply {
             setOnClickListener {
                 val raw = jumpInput.text.toString().trim()
                 val offset = if (raw.startsWith("0x", true)) {
@@ -560,11 +1139,11 @@ class MainActivity : Activity() {
             }
         }
 
-        val bookmarkButton = makeButton("SAVE BOOKMARK", green).apply {
+        val bookmarkButton = makeCompactButton("SAVE BOOKMARK", green).apply {
             setOnClickListener { saveOutputBookmark() }
         }
 
-        val openBookmarkButton = makeButton("OPEN LAST", pink).apply {
+        val openBookmarkButton = makeCompactButton("OPEN LAST", pink).apply {
             setOnClickListener { openLastOutputBookmark() }
         }
 
@@ -578,7 +1157,7 @@ class MainActivity : Activity() {
                 )
             )
         }
-        root.addView(navigationRow, matchWrap())
+        toolsPanel.addView(navigationRow, matchWrap())
 
         searchStatus = TextView(this).apply {
             text = "Search ready. Bookmarks are kept for this session."
@@ -586,26 +1165,167 @@ class MainActivity : Activity() {
             setTextColor(Color.LTGRAY)
             setPadding(4, 5, 4, 5)
         }
-        root.addView(searchStatus, matchWrap())
+        toolsPanel.addView(searchStatus, matchWrap())
 
-        root.addView(
+        val toolsToggle = makeCompactButton("TOOLS ▾  Search • Jump • Pages • Bookmarks", orange).apply {
+            setOnClickListener {
+                val opening = toolsPanel.visibility != View.VISIBLE
+                toolsPanel.visibility = if (opening) View.VISIBLE else View.GONE
+                text = if (opening) "TOOLS ▴  Hide tools" else "TOOLS ▾  Search • Jump • Pages • Bookmarks"
+            }
+        }
+        mainPane.addView(toolsToggle, matchWrap())
+        mainPane.addView(toolsPanel, matchWrap())
+
+        mainPane.addView(
             scroll,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
         )
 
+        if (landscape) {
+            workspace.addView(
+                mainPane,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.90f)
+            )
+
+            val sidePanel = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(3, 3, 3, 3)
+            }
+
+            fun addInfoPanel(label: String, detail: String, accent: Int) {
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    setPadding(1, 2, 1, 2)
+                    background = shape(panel, 6)
+                }
+
+                val heading = TextView(this).apply {
+                    text = label
+                    textSize = 9f
+                    gravity = Gravity.CENTER
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(accent)
+                    setSingleLine(true)
+                }
+
+                val body = TextView(this).apply {
+                    text = detail
+                    textSize = 8f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.LTGRAY)
+                    setSingleLine(true)
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+
+                card.addView(heading, matchWrap())
+                card.addView(body, matchWrap())
+
+                val params = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                ).apply {
+                    setMargins(1, 2, 1, 2)
+                }
+                sidePanel.addView(card, params)
+            }
+
+            addInfoPanel("REG", "No data", cyan)
+            addInfoPanel("STK", "No data", purple)
+            addInfoPanel("BP", "No data", pink)
+
+            workspace.addView(
+                sidePanel,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.10f)
+            )
+        } else {
+            workspace.addView(
+                mainPane,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+
+        root.addView(
+            workspace,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+
+        val workspaceStatus = TextView(this).apply {
+            text = "● READY   •   LLVM 21.1.8   •   AARCH64   •   64-BIT   •   SYSTEM ROTATION"
+            textSize = 10f
+            setTextColor(Color.rgb(100, 220, 170))
+            setPadding(6, 3, 6, 3)
+            setSingleLine(true)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            background = shape(panel, 4)
+        }
+        root.addView(workspaceStatus, matchWrap())
+
         setContentView(root)
 
-        if (initialMode == 7) {
-            moreButton.performClick()
+        if (initialMode >= 0) {
+            pendingInspectionMode = initialMode
+            if (selectedFile != null) {
+                pendingInspectionMode = null
+                if (initialMode == 7) {
+                    showStringAnalyzerDialog()
+                } else {
+                    runInspection(initialMode)
+                }
+            } else if (autoPick) {
+                choose.performClick()
+            }
+        } else if (autoPick) {
+            choose.performClick()
         }
+    }
+
+    private fun showStringAnalyzerDialog() {
+        val lengthInput = EditText(this).apply {
+            hint = "Minimum string length"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+            setText("4")
+        }
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("String Analyzer")
+            .setMessage("Enter minimum string length (1-256)")
+            .setView(lengthInput)
+            .setNegativeButton("CANCEL", null)
+            .setPositiveButton("SCAN") { _, _ ->
+                stringMinLengthInput = lengthInput
+                runInspection(7)
+            }
+            .show()
     }
 
     private fun shape(color: Int, radius: Int): GradientDrawable {
         return GradientDrawable().apply {
             setColor(color)
             cornerRadius = radius.toFloat()
+        }
+    }
+
+    private fun makeCompactButton(label: String, color: Int): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 11f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = shape(color, 8)
+            backgroundTintList = ColorStateList.valueOf(color)
+            setPadding(5, 3, 5, 3)
+            minHeight = 34
+            minimumHeight = 34
         }
     }
 
@@ -668,38 +1388,203 @@ class MainActivity : Activity() {
     ) {
         super.onActivityResult(requestCode, resultCode, data)
 
+
+        if (requestCode == luaOpenFile) {
+            if (resultCode != RESULT_OK) return
+            val uri = data?.data ?: return
+            try {
+                val source = contentResolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "Cannot open Lua source" }
+                    input.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                }
+                showLuaEditor()
+                luaCodeEditor.setText(source)
+                luaResultView.text = "Lua source opened."
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this, "Lua open error: ${e.message}", Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
+
+        if (requestCode == luaSaveFile) {
+            try {
+                if (resultCode != RESULT_OK) return
+                val destination = data?.data ?: return
+                val source = requireNotNull(pendingLuaText) {
+                    "Lua source text missing"
+                }
+                contentResolver.openOutputStream(destination, "wt").use { stream ->
+                    requireNotNull(stream) { "Cannot create Lua file" }
+                    stream.write(source.toByteArray(Charsets.UTF_8))
+                    stream.flush()
+                }
+                Toast.makeText(this, "Lua source saved", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this, "Lua save error: ${e.message}", Toast.LENGTH_LONG
+                ).show()
+            } finally {
+                pendingLuaText = null
+            }
+            return
+        }
+
+        if (requestCode == luaCompileSaveFile) {
+            try {
+                if (resultCode != RESULT_OK) return
+                val destination = data?.data ?: return
+                val compiled = requireNotNull(pendingLuaOutputFile) {
+                    "Compiled Lua bytecode missing"
+                }
+                contentResolver.openOutputStream(destination, "wt").use { stream ->
+                    requireNotNull(stream) { "Cannot create bytecode file" }
+                    compiled.inputStream().use { it.copyTo(stream) }
+                    stream.flush()
+                }
+                Toast.makeText(this, "Lua bytecode saved", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this, "Bytecode save error: ${e.message}", Toast.LENGTH_LONG
+                ).show()
+            } finally {
+                pendingLuaOutputFile = null
+            }
+            return
+        }
+
+        if (requestCode == assemblyCompileSaveFile) {
+            if (resultCode != RESULT_OK) return
+            val destination = data?.data ?: return
+            try {
+                val compiled = requireNotNull(pendingAssemblyObjectFile) {
+                    "Compiled object file missing"
+                }
+                contentResolver.openOutputStream(destination, "wt").use { stream ->
+                    requireNotNull(stream) { "Cannot create object file" }
+                    compiled.inputStream().use { it.copyTo(stream) }
+                    stream.flush()
+                }
+                Toast.makeText(
+                    this, "AArch64 object saved", Toast.LENGTH_LONG
+                ).show()
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this, "Object save error: ${e.message}", Toast.LENGTH_LONG
+                ).show()
+            } finally {
+                pendingAssemblyObjectFile = null
+            }
+            return
+        }
+
+        if (requestCode == assemblyOpenFile) {
+            if (resultCode != RESULT_OK) return
+            val uri = data?.data ?: return
+            try {
+                val source = contentResolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "Cannot open assembly source" }
+                    input.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                }
+                showAssemblyEditor()
+                assemblyCodeEditor.setText(source)
+                Toast.makeText(this, "Assembly source opened",
+                    Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Open error: ${e.message}",
+                    Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+
+        if (requestCode == assemblySaveFile) {
+            try {
+                if (resultCode != RESULT_OK) return
+                val destination = data?.data ?: return
+                val source = requireNotNull(pendingAssemblyText) {
+                    "Assembly text missing"
+                }
+                contentResolver.openOutputStream(destination, "wt").use { output ->
+                    requireNotNull(output) { "Cannot create destination file" }
+                    output.write(source.toByteArray(Charsets.UTF_8))
+                    output.flush()
+                }
+                Toast.makeText(this, "Assembly saved as a new file",
+                    Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Save error: ${e.message}",
+                    Toast.LENGTH_LONG).show()
+            } finally {
+                pendingAssemblyText = null
+            }
+            return
+        }
+
+
         if (requestCode == pickFile) {
             if (resultCode != RESULT_OK) {
+                pendingInspectionMode = null
                 Toast.makeText(this, "File selection cancelled (code: $resultCode)", Toast.LENGTH_LONG).show()
                 return
             }
 
             val uri = data?.data
             if (uri == null) {
+                pendingInspectionMode = null
                 Toast.makeText(this, "Picker returned no file URI", Toast.LENGTH_LONG).show()
                 return
             }
 
             selectedFile = uri
+            searchGeneration++
+            searchMatches.clear()
+            searchIndex = -1
+            outputBookmarks.clear()
+            outputPageHistory.clear()
+            inspectionOutputFile = null
+            outputPageStart = 0L
+            outputPageEnd = 0L
+            previewByteCount = 0
+            hexOriginalPrefixSize = 0
+            saveHexButton.isEnabled = false
+            saveHexButton.alpha = 0.55f
             pathLabel.text = "📂  " + getDisplayName(uri)
-            output.setText("File selected successfully.\\nChoose an operation and tap RUN INSPECTION.")
+            output.setText("File selected successfully.\\nChoose an operation from the ⋮ menu.")
             Toast.makeText(this, "File selected successfully", Toast.LENGTH_SHORT).show()
+
+            val pendingMode = pendingInspectionMode
+            pendingInspectionMode = null
+            if (pendingMode != null) {
+                if (pendingMode == 7) {
+                    showStringAnalyzerDialog()
+                } else {
+                    runInspection(pendingMode)
+                }
+            }
             return
         }
 
-        if (resultCode != RESULT_OK) return
-
         if (requestCode == saveFile) {
-            val destination = data?.data ?: return
-            val source = selectedFile ?: return
-            val editedPrefix = pendingHexBytes ?: return
-
             try {
+                if (resultCode != RESULT_OK) return
+
+                val destination = data?.data ?: return
+                val source = requireNotNull(pendingHexSource) {
+                    "Original file reference missing"
+                }
+                val editedPrefix = requireNotNull(pendingHexBytes) {
+                    "Edited HEX data missing"
+                }
+                val originalPrefixSize = pendingHexOriginalPrefixSize
+                require(originalPrefixSize > 0) {
+                    "Original HEX preview length missing"
+                }
+
                 contentResolver.openInputStream(source).use { input ->
                     requireNotNull(input) { "Cannot read original file" }
-
-                    val originalPrefix = readAtMost(input, editedPrefix.size)
-                    require(originalPrefix.size == editedPrefix.size) {
+                    val originalPrefix = readAtMost(input, originalPrefixSize)
+                    require(originalPrefix.size == originalPrefixSize) {
                         "Original file changed or is too short"
                     }
 
@@ -722,51 +1607,151 @@ class MainActivity : Activity() {
                 ).show()
             } finally {
                 pendingHexBytes = null
+                pendingHexSource = null
+                pendingHexOriginalPrefixSize = 0
             }
+            return
         }
+
+        if (resultCode != RESULT_OK) return
     }
 
-    private fun saveHexCopy() {
-        try {
-            val bytes = mutableListOf<Byte>()
-            var expectedOffset = 0
+    private fun showHexEditorDialog() {
+        if (previewByteCount <= 0 || selectedFile == null) {
+            Toast.makeText(this, "Run HEX Preview first", Toast.LENGTH_SHORT).show()
+            return
+        }
 
-            for (line in output.text.toString().lines()) {
-                val parts = line.trim().split(Regex("\\s+"))
-                if (parts.size < 2) continue
-                if (!parts[0].matches(Regex("[0-9a-fA-F]{8}"))) continue
+        val initial = output.text.toString()
+        val bytes = mutableListOf<String>()
 
-                require(parts[0].toLong(16) == expectedOffset.toLong()) {
-                    "Invalid HEX offset"
+        for (line in initial.lines()) {
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size < 2) continue
+            if (!parts[0].matches(Regex("[0-9a-fA-F]{8}"))) continue
+            for (part in parts.drop(1)) {
+                if (part.matches(Regex("[0-9a-fA-F]{2}"))) {
+                    bytes.add(part.lowercase())
                 }
+            }
+        }
 
-                for (part in parts.drop(1)) {
-                    require(part.matches(Regex("[0-9a-fA-F]{2}"))) {
-                        "Invalid HEX byte: $part"
+        if (bytes.size != previewByteCount) {
+            Toast.makeText(this, "HEX preview is invalid. Run preview again.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val editor = EditText(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 13f
+            setTextColor(Color.rgb(190, 225, 255))
+            setHintTextColor(Color.GRAY)
+            gravity = Gravity.TOP
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setText(bytes.chunked(16).mapIndexed { index, row ->
+                "%08x  %s".format(index * 16, row.joinToString(" "))
+            }.joinToString("\n"))
+            minLines = 12
+            setPadding(10, 10, 10, 10)
+            background = shape(panel, 8)
+        }
+
+        val help = TextView(this).apply {
+            text = "Edit byte pairs (00–FF). Add or remove pairs to insert/delete bytes. Keep 8-digit offsets at each line start; offsets are labels and are recalculated when saving."
+            textSize = 11f
+            setTextColor(Color.LTGRAY)
+            setPadding(4, 4, 4, 8)
+        }
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(12, 8, 12, 4)
+            addView(help)
+            addView(editor, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            ))
+        }
+
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("HEX Editor — first 4096 bytes")
+            .setView(content)
+            .setNegativeButton("CANCEL", null)
+            .setNeutralButton("APPLY", null)
+            .setPositiveButton("SAVE AS", null)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                try {
+                    val parsed = parseHexEditorText(editor.text.toString())
+                    require(parsed.isNotEmpty()) { "No HEX bytes found" }
+                    output.setText(formatHexEditorBytes(parsed))
+                    previewByteCount = parsed.size
+                    Toast.makeText(this, "HEX changes applied to preview", Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                } catch (e: Exception) {
+                    editor.error = e.message ?: "Invalid HEX data"
+                }
+            }
+
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                try {
+                    val parsed = parseHexEditorText(editor.text.toString())
+                    require(parsed.isNotEmpty()) { "No HEX bytes found" }
+
+                    pendingHexBytes = parsed
+                    pendingHexSource = selectedFile
+                        ?: error("Original file is no longer selected")
+                    pendingHexOriginalPrefixSize = hexOriginalPrefixSize
+
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "application/octet-stream"
+                        putExtra(Intent.EXTRA_TITLE, "edited-copy.bin")
                     }
-                    bytes.add(part.toInt(16).toByte())
-                    expectedOffset++
+                    startActivityForResult(intent, saveFile)
+                    dialog.dismiss()
+                } catch (e: Exception) {
+                    editor.error = e.message ?: "Invalid HEX data"
                 }
             }
+        }
+        dialog.show()
+    }
 
-            require(bytes.isNotEmpty()) { "No HEX data found" }
-            require(bytes.size == previewByteCount) {
-                "HEX length changed. Keep all preview bytes before saving."
+    private fun parseHexEditorText(source: String): ByteArray {
+        val result = mutableListOf<Byte>()
+        for (line in source.lines()) {
+            val trimmed = line.substringBefore("#").trim()
+            if (trimmed.isEmpty()) continue
+
+            val parts = trimmed.split(Regex("\\s+")).toMutableList()
+            if (parts.firstOrNull()?.matches(Regex("[0-9a-fA-F]{8}")) == true) {
+                parts.removeAt(0)
             }
 
-            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "application/octet-stream"
-                putExtra(Intent.EXTRA_TITLE, "edited-copy.bin")
+            for (part in parts) {
+                require(part.matches(Regex("[0-9a-fA-F]{2}"))) {
+                    "Invalid byte: $part"
+                }
+                result.add(part.toInt(16).toByte())
             }
-            pendingHexBytes = bytes.toByteArray()
-            startActivityForResult(intent, saveFile)
+        }
+        return result.toByteArray()
+    }
 
-        } catch (e: Exception) {
-            Toast.makeText(
-                this, "HEX error: ${e.message}",
-                Toast.LENGTH_LONG
-            ).show()
+    private fun formatHexEditorBytes(bytes: ByteArray): String {
+        return buildString {
+            for (offset in bytes.indices step 16) {
+                val end = minOf(offset + 16, bytes.size)
+                append("%08x  ".format(offset))
+                append(bytes.sliceArray(offset until end).joinToString(" ") {
+                    "%02x".format(it.toInt() and 0xff)
+                })
+                append("\n")
+            }
+            append("\nHEX preview: ${bytes.size} edited bytes.")
         }
     }
 
@@ -920,6 +1905,8 @@ class MainActivity : Activity() {
         }
 
         searchStatus.text = "Searching output file..."
+        searchGeneration++
+        val generation = searchGeneration
         searchMatches.clear()
         searchIndex = -1
 
@@ -983,6 +1970,7 @@ class MainActivity : Activity() {
                 }
 
                 runOnUiThread {
+                    if (generation != searchGeneration) return@runOnUiThread
                     searchMatches.clear()
                     searchMatches.addAll(matches)
                     searchIndex = if (matches.isEmpty()) -1 else 0
@@ -997,7 +1985,9 @@ class MainActivity : Activity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    searchStatus.text = "Search error: ${e.message}"
+                    if (generation == searchGeneration) {
+                        searchStatus.text = "Search error: ${e.message}"
+                    }
                 }
             }
         }
@@ -1057,26 +2047,34 @@ class MainActivity : Activity() {
         var lastProgress = 0L
 
         fun flushCandidate(writer: java.io.BufferedWriter) {
-            if (overflow) {
-                overflow = false
-                candidateSize = 0
+            val wasOverflow = overflow
+            overflow = false
+
+            if (candidateSize == 0) {
                 candidateStart = -1L
                 return
             }
 
-            if (candidateSize == 0) return
+            var decoded: String? = null
+            var validByteCount = candidateSize
 
-            try {
-                val decoder = Charsets.UTF_8.newDecoder()
-                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            // Remove up to three incomplete trailing UTF-8 bytes.
+            while (validByteCount > 0 && validByteCount >= candidateSize - 3 && decoded == null) {
+                try {
+                    val decoder = Charsets.UTF_8.newDecoder()
+                        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
 
-                val decoded = decoder.decode(
-                    java.nio.ByteBuffer.wrap(candidate, 0, candidateSize)
-                ).toString()
+                    decoded = decoder.decode(
+                        java.nio.ByteBuffer.wrap(candidate, 0, validByteCount)
+                    ).toString()
+                } catch (_: java.nio.charset.CharacterCodingException) {
+                    validByteCount--
+                }
+            }
 
-                val codePoints = decoded.codePoints()
-                val valid = codePoints.allMatch { cp ->
+            if (decoded != null) {
+                val valid = decoded.codePoints().allMatch { cp ->
                     !Character.isISOControl(cp) &&
                     Character.getType(cp) != Character.FORMAT.toInt() &&
                     Character.getType(cp) != Character.LINE_SEPARATOR.toInt() &&
@@ -1087,11 +2085,10 @@ class MainActivity : Activity() {
                     writer.write("0x%016X".format(java.util.Locale.US, candidateStart))
                     writer.write("\t")
                     writer.write(decoded)
+                    if (wasOverflow) writer.write(" [TRUNCATED]")
                     writer.newLine()
                     stringCount++
                 }
-            } catch (_: java.nio.charset.CharacterCodingException) {
-                // Invalid UTF-8 sequences are not reported as strings.
             }
 
             candidateSize = 0
@@ -1143,9 +2140,8 @@ class MainActivity : Activity() {
                                     if (candidateSize < candidate.size) {
                                         candidate[candidateSize++] = value.toByte()
                                     } else {
+                                        // Keep the first 4096 bytes; consume the rest.
                                         overflow = true
-                                        candidateSize = 0
-                                        candidateStart = -1L
                                     }
                                 }
                             } else {
@@ -1219,6 +2215,7 @@ class MainActivity : Activity() {
         inspectionOutputFile = null
         outputPageStart = 0L
         outputPageEnd = 0L
+        searchGeneration++
         searchStatus.text = "Search and bookmarks reset."
 
         saveHexButton.isEnabled = false
@@ -1335,6 +2332,7 @@ class MainActivity : Activity() {
                     runOnUiThread {
                         output.setText(text)
                         previewByteCount = bytes.size
+                        hexOriginalPrefixSize = bytes.size
                         saveHexButton.isEnabled = bytes.isNotEmpty()
                         saveHexButton.alpha =
                             if (bytes.isNotEmpty()) 1f else 0.55f
@@ -1393,14 +2391,24 @@ class MainActivity : Activity() {
                     )
                     1 -> listOf("-f", local.absolutePath)
                     2 -> listOf("-h", local.absolutePath)
-                    3, 5 -> listOf(
+                    3 -> listOf(
                         "--syms",
                         "--demangle",
+                        local.absolutePath
+                    )
+                    5 -> listOf(
+                        "-d",
+                        "--demangle",
+                        "--arch-name=aarch64",
                         local.absolutePath
                     )
                     4 -> listOf(
                         "--dynamic-syms",
                         "--demangle",
+                        local.absolutePath
+                    )
+                    8 -> listOf(
+                        "--private-headers",
                         local.absolutePath
                     )
                     else -> error("Unknown inspection mode")
@@ -1464,7 +2472,11 @@ class MainActivity : Activity() {
                     progressBar.isIndeterminate = false
                     progressBar.progress = 100
                     progressText.text =
-                        "Inspection complete (exit code $exit)"
+                        if (exit == 0) {
+                            "Inspection complete"
+                        } else {
+                            "Inspection failed (exit code $exit)"
+                        }
                 }
 
             } catch (e: Exception) {
