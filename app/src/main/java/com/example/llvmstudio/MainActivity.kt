@@ -330,7 +330,66 @@ class MainActivity : Activity() {
             addView(output)
         }
 
-        root.addView(title)
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        title.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        headerRow.addView(
+            title,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+
+        val moreButton = makeButton("⋮", purple).apply {
+            textSize = 26f
+            setPadding(8, 0, 8, 0)
+            setOnClickListener { anchor ->
+                val popup = PopupMenu(this@MainActivity, anchor)
+                val operations = listOf(
+                    "⚙️ Full Disassembly (AArch64)",
+                    "📋 Show ELF Headers",
+                    "🧩 Show Sections",
+                    "🔎 Static Symbols",
+                    "🌐 Dynamic Symbols",
+                    "🧬 Functions / Static Symbols",
+                    "🔢 HEX Preview",
+                    "🔤 String Analyzer"
+                )
+
+                operations.forEachIndexed { index, name ->
+                    popup.menu.add(0, index, index, name)
+                }
+
+                popup.setOnMenuItemClickListener { item ->
+                    val mode = item.itemId
+                    if (mode == 7) {
+                        val lengthInput = EditText(this@MainActivity).apply {
+                            hint = "Minimum string length"
+                            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                            setSingleLine(true)
+                            setText("4")
+                        }
+                        android.app.AlertDialog.Builder(this@MainActivity)
+                            .setTitle("String Analyzer")
+                            .setMessage("Enter minimum string length (1-256)")
+                            .setView(lengthInput)
+                            .setNegativeButton("CANCEL", null)
+                            .setPositiveButton("SCAN") { _, _ ->
+                                stringMinLengthInput = lengthInput
+                                runInspection(7)
+                            }
+                            .show()
+                    } else {
+                        runInspection(mode)
+                    }
+                    true
+                }
+                popup.show()
+            }
+        }
+        headerRow.addView(moreButton)
+        root.addView(headerRow, matchWrap())
 
         val homeButton = makeButton("← MAIN MENU", cyan)
         homeButton.setOnClickListener { showHome() }
@@ -339,22 +398,6 @@ class MainActivity : Activity() {
         root.addView(pathLabel, matchWrap())
         addGap(root, 12)
         root.addView(choose, matchWrap())
-        root.addView(modeLabel)
-        root.addView(command, matchWrap())
-        stringMinLengthInput = EditText(this).apply {
-            hint = "Minimum string length (default 4)"
-            setSingleLine(true)
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            setText("4")
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-            setPadding(12, 10, 12, 10)
-            background = shape(panel, 10)
-        }
-        root.addView(stringMinLengthInput, matchWrap())
-        addGap(root, 10)
-        root.addView(run, matchWrap())
 
         progressText = TextView(this).apply {
             text = "Ready"
@@ -550,6 +593,10 @@ class MainActivity : Activity() {
         )
 
         setContentView(root)
+
+        if (initialMode == 7) {
+            moreButton.performClick()
+        }
     }
 
     private fun shape(color: Int, radius: Int): GradientDrawable {
